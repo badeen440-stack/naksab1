@@ -1,1 +1,15 @@
 
+{
+  "name": "naksab1",
+  "version": "1.0.0",
+  "description": "Naksab 1 trading signals engine",
+  "main": "server/server.js",
+  "scripts": {
+    "start": "node server/server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "cors": "^2.8.5"
+  }
+}
+
