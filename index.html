@@ -1,1 +1,51 @@
 
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نكسب 1</title>
+<style>
+body{margin:0;background:#0b1220;color:white;font-family:Arial;padding:20px}
+h1{color:#35d49a;text-align:center}
+.card{background:#172338;padding:16px;border-radius:14px;margin:12px 0}
+.price{font-size:22px;font-weight:bold}
+.signal{color:#35d49a;font-weight:bold}
+button{background:#35d49a;border:0;padding:13px 20px;border-radius:9px;font-weight:bold;width:100%}
+</style>
+</head>
+<body>
+<h1>نكسب 1</h1>
+<div class="card" id="status">جاري الاتصال بالخادم...</div>
+<div id="signals"></div>
+<button onclick="loadSignals()">تحديث الإشارات</button>
+<script>
+const API="https://naksab1-production.up.railway.app";
+
+async function loadSignals(){
+ const status=document.getElementById("status");
+ const box=document.getElementById("signals");
+ status.textContent="جاري جلب البيانات...";
+ try{
+  const response=await fetch(API+"/api/signals");
+  const data=await response.json();
+  if(!data.success) throw new Error("فشل جلب الإشارات");
+  status.textContent="متصل · بيانات Binance";
+  box.innerHTML=data.signals.map(s=>`
+   <div class="card">
+    <h2>${s.symbol}</h2>
+    <div class="price">${s.price}</div>
+    <p>EMA20: ${s.ema20.toFixed(6)}</p>
+    <p>EMA50: ${s.ema50.toFixed(6)}</p>
+    <p>RSI: ${s.rsi.toFixed(2)}</p>
+    <p class="signal">${s.signal}</p>
+   </div>`).join("");
+ }catch(e){
+  status.textContent="تعذر الاتصال: "+e.message;
+ }
+}
+loadSignals();
+</script>
+</body>
+</html>
+
