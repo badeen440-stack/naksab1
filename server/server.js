@@ -36,6 +36,28 @@ app.get("/api/signals", async (req, res) => {
   }
 });
 
+let demoState = {
+  balance: 10000,
+  positions: {},
+  history: [],
+  updatedAt: null
+};
+
+app.post("/api/demo-state", (req, res) => {
+  const d = req.body;
+  if (!d || typeof d.balance !== "number" ||
+      !d.positions || typeof d.positions !== "object" ||
+      !Array.isArray(d.history)) {
+    return res.status(400).json({success:false});
+  }
+  demoState = {...d, updatedAt: new Date().toISOString()};
+  res.json({success:true});
+});
+
+app.get("/api/demo-state", (req, res) => {
+  res.json({success:true, ...demoState});
+});
+
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
