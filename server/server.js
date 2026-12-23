@@ -218,6 +218,72 @@ app.post("/api/binance-testnet/buy", async (req, res) => {
 });
 
     
+app.post("/api/binance-testnet/execute-buy", async (req, res) => {
+  try {
+    if (req.headers.authorization !== `Bearer ${process.env.DEMO_ORDER_TOKEN}`) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+
+    if (req.body.confirm !== "BUY_BTC_TESTNET_0.00021000") {
+      return res.status(400).json({ success: false, error: "Confirmation required" });
+    }
+
+    const key = process.env.BINANCE_API_KEY;
+    const secret = process.env.BINANCE_API_SECRET;
+
+    if (!key || !secret) {
+      return res.status(503).json({ success: false, error: "Missing API keys" });
+    }
+
+    const params = new URLSearchParams({
+      symbol: "BTCUSDT",
+      side: "BUY",
+      type: "MARKET",
+      quantity: "0.00021000",
+      recvWindow: "5000",
+      timestamp: Date.now().toString()
+    });
+
+    const query = params.toString();
+    const signature = crypto.createHmac("sha256", secret)
+      .update(query).digest("hex");
+
+    const response = await fetch(
+      "https://testnet.binance.vision/api/v3/order",
+      {
+        method: "POST",
+        headers: {
+          "X-MBX-APIKEY": key,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: query + "&signature=" + signature
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        success: false,
+        binanceError: data
+      });
+    }
+
+    res.json({
+      success: true,
+      mode: "TESTNET",
+      symbol: data.symbol,
+      orderId: data.orderId,
+      status: data.status,
+      executedQty: data.executedQty,
+      cummulativeQuoteQty: data.cummulativeQuoteQty
+    });
+
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
       
 
   
