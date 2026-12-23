@@ -289,7 +289,30 @@ app.post("/api/binance-testnet/execute-buy", async (req, res) => {
   
 
 const PORT = process.env.PORT || 3000;
+app.get("/api/binance-testnet/btc-balance", async (req, res) => {
+  try {
+    const p = new URLSearchParams({
+      timestamp: Date.now().toString(),
+      recvWindow: "5000"
+    });
+    const q = p.toString();
+    const sig = crypto.createHmac("sha256", process.env.BINANCE_API_SECRET)
+      .update(q).digest("hex");
 
+    const r = await fetch(
+      `https://testnet.binance.vision/api/v3/account?${q}&signature=${sig}`,
+      { headers: { "X-MBX-APIKEY": process.env.BINANCE_API_KEY } }
+    );
+
+    const d = await r.json();
+    if (!r.ok) return res.status(r.status).json(d);
+
+    const btc = d.balances.find(x => x.asset === "BTC");
+    res.json({ success: true, BTC: btc || { free: "0", locked: "0" } });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Naksab 1 running on port ${PORT}`);
 });
