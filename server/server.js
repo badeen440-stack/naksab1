@@ -147,8 +147,76 @@ app.get("/api/binance-testnet/balance", async (req, res) => {
     res.status(500).json({ success: false, error: e.message });
   }
 });
+
 app.post("/api/binance-testnet/buy", async (req, res) => {
   try {
+    if (req.headers.authorization !== `Bearer ${process.env.DEMO_ORDER_TOKEN}`) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+
+    const symbol = req.body.symbol || "BTCUSDT";
+
+    if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol)) {
+      return res.status(400).json({ success: false, error: "Invalid symbol" });
+    }
+
+    const key = process.env.BINANCE_API_KEY;
+    const secret = process.env.BINANCE_API_SECRET;
+
+    if (!key || !secret) {
+      return res.status(503).json({ success: false, error: "Missing API keys" });
+    }
+
+    const params = new URLSearchParams({
+      symbol,
+      side: "BUY",
+      type: "MARKET",
+      quoteOrderQty: "10",
+      recvWindow: "5000",
+      timestamp: Date.now().toString()
+    });
+
+    const query = params.toString();
+
+    const signature = crypto
+      .createHmac("sha256", secret)
+      .update(query)
+      .digest("hex");
+
+    const response = await fetch(
+      "https://testnet.binance.vision/api/v3/order/test",
+      {
+        method: "POST",
+        headers: {
+          "X-MBX-APIKEY": key,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: query + "&signature=" + signature
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        success: false,
+        binanceError: data
+      });
+    }
+
+    res.json({
+      success: true,
+      mode: "DRY RUN",
+      symbol,
+      amount: "10 USDT",
+      message: "Order validation successful. No trade executed."
+    });
+
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
     if (req.headers.authorization !== `Bearer ${process.env.DEMO_ORDER_TOKEN}`) {
       return res.status(401).json({ success: false, error: "Unauthorized" });
     }
