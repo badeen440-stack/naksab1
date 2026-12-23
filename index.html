@@ -176,7 +176,62 @@ async function refreshAll(){
   busy=false;
  }
 }
+function updateAmountLabel(){
+ const side=document.getElementById("tradeSide").value;
+ document.getElementById("amountLabel").textContent=
+ side==="BUY"?"المبلغ USDT (الحد الأقصى 10)":"كمية العملة المراد بيعها";
+}
 
+async function manualTrade(){
+ const btn=document.getElementById("tradeBtn");
+ const result=document.getElementById("tradeResult");
+ const token=document.getElementById("tradeToken").value.trim();
+ const symbol=document.getElementById("tradeSymbol").value;
+ const side=document.getElementById("tradeSide").value;
+ const amount=Number(document.getElementById("tradeAmount").value);
+
+ if(!token || !Number.isFinite(amount) || amount<=0){
+  result.textContent="أدخل مفتاح الحماية ومبلغاً صحيحاً";
+  return;
+ }
+
+ if(!confirm("تأكيد تنفيذ أمر "+side+" على "+symbol+" في Testnet؟"))return;
+
+ btn.disabled=true;
+ result.textContent="جاري إرسال الأمر...";
+
+ try{
+  const r=await fetch(API+"/api/binance-testnet/manual-order",{
+   method:"POST",
+   headers:{
+    "Content-Type":"application/json",
+    "Authorization":"Bearer "+token
+   },
+   body:JSON.stringify({
+    symbol,side,amount,
+    confirm:"NAKSAB1_MANUAL_TESTNET"
+   })
+  });
+
+  const d=await r.json();
+
+  if(!r.ok || !d.success){
+   throw new Error(d.error || JSON.stringify(d.binanceError || d));
+  }
+
+  result.textContent=
+   "نجح الأمر ✓ رقم العملية: "+d.orderId+
+   " · الحالة: "+d.status;
+
+  document.getElementById("tradeToken").value="";
+  await refreshAll();
+
+ }catch(e){
+  result.textContent="فشل الأمر: "+e.message;
+ }finally{
+  btn.disabled=false;
+ }
+}
 refreshAll();
 setInterval(refreshAll,15000);
 </script>
