@@ -217,65 +217,11 @@ app.post("/api/binance-testnet/buy", async (req, res) => {
   }
 });
 
-    if (req.headers.authorization !== `Bearer ${process.env.DEMO_ORDER_TOKEN}`) {
-      return res.status(401).json({ success: false, error: "Unauthorized" });
-    }
+    
+      
 
-    const symbol = req.body.symbol || "BTCUSDT";
-    const priceResponse = await fetch(
-  `https://testnet.binance.vision/api/v3/ticker/price?symbol=${symbol}`
-);
-const priceData = await priceResponse.json();
-const price = Number(priceData.price);
+  
 
-if (!priceResponse.ok || !Number.isFinite(price) || price <= 0) {
-  return res.status(400).json({ success: false, error: "Invalid price" });
-}
-    const quantity = Number((10 / price).toFixed(5));
-
-    if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol) ||
-        !Number.isFinite(quantity) || quantity <= 0) {
-      return res.status(400).json({ success: false, error: "Invalid order" });
-    }
-
-    const params = new URLSearchParams({
-      symbol,
-      side: "BUY",
-      type: "MARKET",
-      quantity: String(quantity),
-      recvWindow: "5000",
-      timestamp: Date.now().toString()
-    });
-
-    const query = params.toString();
-    const signature = crypto.createHmac("sha256", process.env.BINANCE_API_SECRET)
-      .update(query).digest("hex");
-
-    const response = await fetch(
-      `https://testnet.binance.vision/api/v3/order?${query}&signature=${signature}`,
-      {
-        method: "POST",
-        headers: { "X-MBX-APIKEY": process.env.BINANCE_API_KEY }
-      }
-    );
-
-    const data = await response.json();
-
-if (!response.ok) {
-  return res.status(response.status).json({
-    success: false,
-    binanceError: data
-  });
-}
-
-res.json({
-  success: true,
-  order: data
-});
-  } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
