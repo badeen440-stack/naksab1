@@ -152,7 +152,16 @@ app.post("/api/binance-testnet/buy", async (req, res) => {
     }
 
     const symbol = req.body.symbol || "BTCUSDT";
-    const quantity = Number(req.body.quantity);
+    const priceResponse = await fetch(
+  `https://testnet.binance.vision/api/v3/ticker/price?symbol=${symbol}`
+);
+const priceData = await priceResponse.json();
+const price = Number(priceData.price);
+
+if (!priceResponse.ok || !Number.isFinite(price) || price <= 0) {
+  return res.status(400).json({ success: false, error: "Invalid price" });
+}
+    const quantity = Number((10 / Number(req.body.price)).toFixed(5));
 
     if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol) ||
         !Number.isFinite(quantity) || quantity <= 0) {
