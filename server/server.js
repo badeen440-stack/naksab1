@@ -284,7 +284,121 @@ app.post("/api/binance-testnet/execute-buy", async (req, res) => {
   }
 });
 
-      
+  
+app.post("/api/binance-testnet/manual-order", async (req, res) => {
+  try {
+    const token = process.env.DEMO_ORDER_TOKEN;
+    if (!token || req.headers.authorization !== `Bearer ${token}`) {
+      return res.status(401).json({success:false,error:"Unauthorized"});
+    }
+
+    const {symbol, side, amount, confirm} = req.body;
+
+    if (confirm !== "NAKSAB1_MANUAL_TESTNET") {
+      return res.status(400).json({success:false,error:"Confirmation required"});
+    }
+
+    if (!["BTCUSDT","ETHUSDT","DOGEUSDT"].includes(symbol) ||
+        !["BUY","SELL"].includes(side)) {
+      return res.status(400).json({success:false,error:"Invalid order"});
+    }
+
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({success:false,error:"Invalid amount"});
+    }
+
+    const key = process.env.BINANCE_API_KEY;
+    const secret = process.env.BINANCE_API_SECRET;
+    if (!key || !secret) {
+      return res.status(503).json({success:false,error:"Missing API keys"});
+    }
+
+    const signedRequest = async (endpoint, values) => {
+      const p = new URLSearchParams({
+        ...values,
+        recvWindow:"5000",
+        timestamp:Date.now().toString()
+      });
+      const q = p.toString();
+      const sig = crypto.createHmac("sha256",secret)
+        .update(q).digest("hex");
+
+      return fetch("https://testnet.binance.vision"+endpoint+"?"+q+
+        "&signature="+sig, {
+          method:"POST",
+          headers:{"X-MBX-APIKEY":key}
+        });
+    };
+
+    let params = {symbol, side, type:"MARKET"};
+
+    if (side === "BUY") {
+      if (value > 10) {
+        return res.status(400).json({success:false,error:"Maximum buy is 10 USDT"});
+      }
+      params.quoteOrderQty = value.toFixed(2);
+    } else {
+      const asset = symbol.replace("USDT","");
+      const accountParams = new URLSearchParams({
+        timestamp:Date.now().toString(),
+        recvWindow:"5000"
+      });
+      const aq = accountParams.toString();
+      const asig = crypto.createHmac("sha256",secret)
+        .update(aq).digest("hex");
+
+      const ar = await fetch(
+        "https://testnet.binance.vision/api/v3/account?"+aq+"&signature="+asig,
+        {headers:{"X-MBX-APIKEY":key}}
+      );
+      const account = await ar.json();
+      if (!ar.ok) return res.status(ar.status).json(account);
+
+      const holding = account.balances.find(x => x.asset === asset);
+      const free = Number(holding?.free || 0);
+
+      const ticker = await fetch(
+        "https://testnet.binance.vision/api/v3/ticker/price?symbol="+symbol
+      );
+      const priceData = await ticker.json();
+      if (!ticker.ok) return res.status(ticker.status).json(priceData);
+
+      if (value > free || value * Number(priceData.price) > 10) {
+        return res.status(400).json({
+          success:false,
+          error:"Insufficient balance or sell limit exceeded"
+        });
+      }
+
+      params.quantity = String(value);
+    }
+
+    const response = await signedRequest("/api/v3/order",params);
+    const data = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        success:false, binanceError:data
+      });
+    }
+
+    res.json({
+      success:true,
+      mode:"TESTNET",
+      symbol:data.symbol,
+      side:data.side,
+      orderId:data.orderId,
+      status:data.status,
+      executedQty:data.executedQty,
+      cummulativeQuoteQty:data.cummulativeQuoteQty
+    });
+
+  } catch(e) {
+    res.status(500).json({success:false,error:e.message});
+  }
+});
+    
 
   
 
