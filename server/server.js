@@ -313,6 +313,30 @@ app.get("/api/binance-testnet/btc-balance", async (req, res) => {
     res.status(500).json({ success: false, error: e.message });
   }
 });
+app.get("/api/monitor", async (req, res) => {
+  try {
+    const r = await fetch(
+      "https://testnet.binance.vision/api/v3/ticker/price?symbol=BTCUSDT"
+    );
+    const d = await r.json();
+
+    const price = Number(d.price);
+    const qty = 0.00021000;
+    const cost = 9.85972260;
+    const value = price * qty;
+
+    res.json({
+      success: true,
+      symbol: "BTCUSDT",
+      price,
+      quantity: qty,
+      value,
+      pnl: value - cost
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Naksab 1 running on port ${PORT}`);
 });
