@@ -161,7 +161,7 @@ const price = Number(priceData.price);
 if (!priceResponse.ok || !Number.isFinite(price) || price <= 0) {
   return res.status(400).json({ success: false, error: "Invalid price" });
 }
-    const quantity = Number((10 / Number(req.body.price)).toFixed(5));
+    const quantity = Number((10 / price).toFixed(5));
 
     if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol) ||
         !Number.isFinite(quantity) || quantity <= 0) {
