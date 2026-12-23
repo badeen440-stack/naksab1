@@ -192,7 +192,18 @@ if (!priceResponse.ok || !Number.isFinite(price) || price <= 0) {
     );
 
     const data = await response.json();
-    res.status(response.status).json(data);
+
+if (!response.ok) {
+  return res.status(response.status).json({
+    success: false,
+    binanceError: data
+  });
+}
+
+res.json({
+  success: true,
+  order: data
+});
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
