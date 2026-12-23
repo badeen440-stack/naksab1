@@ -89,6 +89,13 @@ app.get("/api/binance-testnet/check", async (req, res) => {
 
     const data = await response.json();
 
+if (!response.ok) {
+  return res.status(response.status).json({
+    success: false,
+    binanceError: data
+  });
+}
+
     if (!response.ok) {
       return res.status(response.status).json({
         success: false,
