@@ -54,7 +54,38 @@ footer{text-align:center;color:#8191a8;font-size:12px;padding:18px}
 
 <h2>📈 إشارات السوق</h2>
 <div id="signals"></div>
+<div class="card">
+ <h2>🛒 التداول اليدوي التجريبي</h2>
 
+ <label>العملة</label>
+ <select id="tradeSymbol">
+  <option value="BTCUSDT">BTC</option>
+  <option value="ETHUSDT">ETH</option>
+  <option value="DOGEUSDT">DOGE</option>
+ </select>
+
+ <p>نوع العملية</p>
+ <select id="tradeSide" onchange="updateAmountLabel()">
+  <option value="BUY">شراء بالمبلغ USDT</option>
+  <option value="SELL">بيع بكمية العملة</option>
+ </select>
+
+ <p id="amountLabel">المبلغ USDT (الحد الأقصى 10)</p>
+ <input id="tradeAmount" type="number" min="0" step="any"
+  placeholder="مثال: 5"
+  style="width:100%;padding:14px;border-radius:9px">
+
+ <p>مفتاح الحماية</p>
+ <input id="tradeToken" type="password"
+  placeholder="أدخل مفتاح الحماية"
+  autocomplete="off"
+  style="width:100%;padding:14px;border-radius:9px">
+
+ <button id="tradeBtn" onclick="manualTrade()"
+  style="margin-top:14px">تنفيذ الأمر التجريبي</button>
+
+ <p id="tradeResult" class="muted">لا توجد أوامر جديدة</p>
+</div>
 <button onclick="refreshAll()">تحديث البيانات الآن</button>
 
 <footer>
