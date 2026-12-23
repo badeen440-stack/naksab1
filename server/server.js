@@ -1,6 +1,7 @@
 
 const express = require("express");
 const cors = require("cors");
+const crypto = require("crypto");
 const { getSignals } = require("./engine");
 
 const app = express();
@@ -57,7 +58,58 @@ app.post("/api/demo-state", (req, res) => {
 app.get("/api/demo-state", (req, res) => {
   res.json({success:true, ...demoState});
 });
+app.get("/api/binance-testnet/check", async (req, res) => {
+  const key = process.env.BINANCE_API_KEY;
+  const secret = process.env.BINANCE_API_SECRET;
 
+  if (!key || !secret) {
+    return res.status(503).json({
+      success: false,
+      error: "API keys missing"
+    });
+  }
+
+  try {
+    const params = new URLSearchParams({
+      omitZeroBalances: "true",
+      recvWindow: "5000",
+      timestamp: Date.now().toString()
+    });
+
+    const query = params.toString();
+    const signature = crypto
+      .createHmac("sha256", secret)
+      .update(query)
+      .digest("hex");
+
+    const response = await fetch(
+      `https://testnet.binance.vision/api/v3/account?${query}&signature=${signature}`,
+      { headers: { "X-MBX-APIKEY": key } }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        success: false,
+        error: data.msg || "Binance connection failed"
+      });
+    }
+
+    res.json({
+      success: true,
+      network: "Binance Spot Testnet",
+      canTrade: data.canTrade,
+      assetsWithBalance: (data.balances || []).length
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
