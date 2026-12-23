@@ -110,6 +110,41 @@ app.get("/api/binance-testnet/check", async (req, res) => {
     });
   }
 });
+app.get("/api/binance-testnet/balance", async (req, res) => {
+  try {
+    const params = new URLSearchParams({
+      recvWindow: "5000",
+      timestamp: Date.now().toString()
+    });
+
+    const query = params.toString();
+    const signature = crypto
+      .createHmac("sha256", process.env.BINANCE_API_SECRET)
+      .update(query)
+      .digest("hex");
+
+    const response = await fetch(
+      `https://testnet.binance.vision/api/v3/account?${query}&signature=${signature}`,
+      { headers: { "X-MBX-APIKEY": process.env.BINANCE_API_KEY } }
+    );
+
+    const data = await response.json();
+    if (!response.ok) {
+      return res.status(response.status).json(data);
+    }
+
+    const usdt = data.balances.find(x => x.asset === "USDT");
+
+    res.json({
+      success: true,
+      asset: "USDT",
+      free: usdt.free,
+      locked: usdt.locked
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, "0.0.0.0", () => {
