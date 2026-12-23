@@ -4,48 +4,150 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b1220">
 <title>نكسب 1</title>
 <style>
-body{margin:0;background:#0b1220;color:white;font-family:Arial;padding:20px}
-h1{color:#35d49a;text-align:center}
+*{box-sizing:border-box}
+body{margin:0;background:#0b1220;color:#fff;font-family:Arial;padding:16px}
+h1{color:#35d49a;text-align:center;margin:12px}
+h2{font-size:19px}
 .card{background:#172338;padding:16px;border-radius:14px;margin:12px 0}
-.price{font-size:22px;font-weight:bold}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.value{font-size:21px;font-weight:bold;margin-top:9px;direction:ltr;text-align:right}
+.muted{color:#9aabc2;font-size:13px}
+.green{color:#35d49a}
+.red{color:#ff7777}
+button{background:#35d49a;color:#07151a;border:0;padding:14px;border-radius:10px;font-weight:bold;width:100%;font-size:16px}
+.price{font-size:22px;font-weight:bold;direction:ltr;text-align:right}
 .signal{color:#35d49a;font-weight:bold}
-button{background:#35d49a;border:0;padding:13px 20px;border-radius:9px;font-weight:bold;width:100%}
+#status{color:#35d49a;text-align:center}
+footer{text-align:center;color:#8191a8;font-size:12px;padding:18px}
 </style>
 </head>
 <body>
-<h1>نكسب 1</h1>
-<div class="card" id="status">جاري الاتصال بالخادم...</div>
+
+<h1>نكسب 1 🚀</h1>
+<div class="card" id="status">جاري الاتصال...</div>
+
+<div class="grid">
+ <div class="card">
+  <div class="muted">رصيد USDT التجريبي</div>
+  <div class="value" id="usdt">--</div>
+ </div>
+ <div class="card">
+  <div class="muted">رصيد BTC التجريبي</div>
+  <div class="value" id="btc">--</div>
+ </div>
+</div>
+
+<div class="card">
+ <h2>📊 الصفقة المفتوحة - BTC</h2>
+ <div class="muted">سعر BTC الحالي</div>
+ <div class="price" id="price">--</div>
+ <p>كمية الشراء: <b id="qty">0.00021000 BTC</b></p>
+ <p>قيمة الصفقة: <b id="position">--</b> USDT</p>
+ <p>تكلفة الشراء: <b>9.85972260 USDT</b></p>
+ <p>الربح / الخسارة:</p>
+ <div class="value" id="pnl">--</div>
+ <div class="muted" id="updated">بانتظار البيانات</div>
+</div>
+
+<h2>📈 إشارات السوق</h2>
 <div id="signals"></div>
-<button onclick="loadSignals()">تحديث الإشارات</button>
+
+<button onclick="refreshAll()">تحديث البيانات الآن</button>
+
+<footer>
+نكسب 1 · وضع تجريبي فقط · لا توجد أوامر تداول تلقائية
+</footer>
+
 <script>
 const API="https://naksab1-production.up.railway.app";
+let busy=false;
 
-async function loadSignals(){
- const status=document.getElementById("status");
- const box=document.getElementById("signals");
- status.textContent="جاري جلب البيانات...";
+function fmt(n,d=4){
+ return Number(n).toLocaleString("en-US",{
+  minimumFractionDigits:d,
+  maximumFractionDigits:d
+ });
+}
+
+async function get(path){
+ const r=await fetch(API+path);
+ const d=await r.json();
+ if(!r.ok || d.success===false) throw new Error("فشل "+path);
+ return d;
+}
+
+async function refreshAll(){
+ if(busy)return;
+ busy=true;
+ document.getElementById("status").textContent="جاري تحديث البيانات...";
  try{
-  const response=await fetch(API+"/api/signals");
-  const data=await response.json();
-  if(!data.success) throw new Error("فشل جلب الإشارات");
-  status.textContent="متصل · بيانات Binance";
-  box.innerHTML=data.signals.map(s=>`
-   <div class="card">
-    <h2>${s.symbol}</h2>
-    <div class="price">${s.price}</div>
-    <p>EMA20: ${s.ema20.toFixed(6)}</p>
-    <p>EMA50: ${s.ema50.toFixed(6)}</p>
-    <p>RSI: ${s.rsi.toFixed(2)}</p>
-    <p class="signal">${s.signal}</p>
-   </div>`).join("");
+  const results=await Promise.allSettled([
+   get("/api/binance-testnet/balance"),
+   get("/api/binance-testnet/btc-balance"),
+   get("/api/monitor"),
+   get("/api/signals")
+  ]);
+
+  const [usdt,btc,monitor,signals]=results;
+
+  if(usdt.status==="fulfilled"){
+   document.getElementById("usdt").textContent=
+    fmt(usdt.value.free,4);
+  }
+
+  if(btc.status==="fulfilled"){
+   document.getElementById("btc").textContent=
+    fmt(btc.value.BTC.free,8);
+  }
+
+  if(monitor.status==="fulfilled"){
+   const m=monitor.value;
+   document.getElementById("price").textContent=
+    "$"+fmt(m.price,2);
+   document.getElementById("position").textContent=
+    fmt(m.value,8);
+   document.getElementById("pnl").textContent=
+    (m.pnl>=0?"+":"")+fmt(m.pnl,8)+" USDT";
+
+   document.getElementById("pnl").className=
+    "value "+(m.pnl>=0?"green":"red");
+
+   document.getElementById("updated").textContent=
+    "آخر تحديث: "+new Date().toLocaleTimeString("ar-SA");
+  }
+
+  if(signals.status==="fulfilled"){
+   document.getElementById("signals").innerHTML=
+    signals.value.signals.map(s=>`
+     <div class="card">
+      <h2>${s.symbol}</h2>
+      <div class="price">${fmt(s.price,8)}</div>
+      <p>EMA20: ${fmt(s.ema20,6)}</p>
+      <p>EMA50: ${fmt(s.ema50,6)}</p>
+      <p>RSI: ${fmt(s.rsi,2)}</p>
+      <p class="signal">${s.signal}</p>
+     </div>
+    `).join("");
+  }
+
+  const ok=results.filter(x=>x.status==="fulfilled").length;
+  document.getElementById("status").textContent=
+   ok===4?"متصل · جميع البيانات محدثة ✓":
+   "اتصال جزئي · "+ok+" من 4 خدمات تعمل";
+
  }catch(e){
-  status.textContent="تعذر الاتصال: "+e.message;
+  document.getElementById("status").textContent=
+   "تعذر الاتصال: "+e.message;
+ }finally{
+  busy=false;
  }
 }
-loadSignals();
+
+refreshAll();
+setInterval(refreshAll,15000);
 </script>
 </body>
 </html>
-
