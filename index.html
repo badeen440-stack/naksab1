@@ -8,55 +8,75 @@
 <title>نكسب 1</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#0b1220;color:#fff;font-family:Arial;padding:16px}
-h1{color:#35d49a;text-align:center;margin:12px}
-h2{font-size:19px}
-.card{background:#172338;padding:16px;border-radius:14px;margin:12px 0}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.value{font-size:21px;font-weight:bold;margin-top:9px;direction:ltr;text-align:right}
+body{margin:0;background:#0b1220;color:#fff;font-family:Arial;padding:14px}
+h1{color:#35d49a;text-align:center}
+h2{font-size:18px}
+.card{background:#172338;padding:15px;border-radius:14px;margin:12px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.value,.price{font-size:20px;font-weight:bold;direction:ltr;text-align:right;margin-top:8px}
 .muted{color:#9aabc2;font-size:13px}
 .green{color:#35d49a}
 .red{color:#ff7777}
-button{background:#35d49a;color:#07151a;border:0;padding:14px;border-radius:10px;font-weight:bold;width:100%;font-size:16px}
-.price{font-size:22px;font-weight:bold;direction:ltr;text-align:right}
-.signal{color:#35d49a;font-weight:bold}
-#status{color:#35d49a;text-align:center}
+button{background:#35d49a;color:#07151a;border:0;padding:13px;border-radius:10px;font-weight:bold;width:100%;font-size:15px;margin-top:8px}
+button:disabled{opacity:.5}
+.stop{background:#ff7777}
+.secondary{background:#34445e;color:#fff}
+input,select{width:100%;padding:13px;border-radius:9px;margin:7px 0;background:#0b1220;color:#fff;border:1px solid #40516b}
+.row{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #304058}
+.row span:last-child{direction:ltr;text-align:left}
+.status{text-align:center;color:#35d49a}
+.small{font-size:12px;color:#9aabc2}
 footer{text-align:center;color:#8191a8;font-size:12px;padding:18px}
 </style>
 </head>
 <body>
 
 <h1>نكسب 1 🚀</h1>
-<div class="card" id="status">جاري الاتصال...</div>
+<div class="card status" id="status">جاري الاتصال...</div>
 
 <div class="grid">
  <div class="card">
-  <div class="muted">رصيد USDT التجريبي</div>
+  <div class="muted">رصيد USDT</div>
   <div class="value" id="usdt">--</div>
  </div>
  <div class="card">
-  <div class="muted">رصيد BTC التجريبي</div>
+  <div class="muted">رصيد BTC في الحساب</div>
   <div class="value" id="btc">--</div>
  </div>
 </div>
 
 <div class="card">
- <h2>📊 الصفقة المفتوحة - BTC</h2>
- <div class="muted">سعر BTC الحالي</div>
- <div class="price" id="price">--</div>
- <p>كمية الشراء: <b id="qty">0.00021000 BTC</b></p>
- <p>قيمة الصفقة: <b id="position">--</b> USDT</p>
- <p>تكلفة الشراء: <b>9.85972260 USDT</b></p>
- <p>الربح / الخسارة:</p>
- <div class="value" id="pnl">--</div>
- <div class="muted" id="updated">بانتظار البيانات</div>
+ <h2>📊 أداء صفقات نكسب 1</h2>
+ <div class="row"><span>سعر BTC</span><span id="price">--</span></div>
+ <div class="row"><span>كمية BTC التابعة للمشروع</span><span id="qty">--</span></div>
+ <div class="row"><span>قيمة مركز BTC</span><span id="position">--</span></div>
+ <div class="row"><span>ربح / خسارة BTC</span><span id="pnl">--</span></div>
+ <div id="performance"></div>
+ <div class="small" id="updated">بانتظار البيانات</div>
 </div>
 
-<h2>📈 إشارات السوق</h2>
-<div id="signals"></div>
+<div class="card">
+ <h2>🤖 التداول الآلي</h2>
+ <div class="row"><span>الحالة</span><span id="autoStatus">متوقف</span></div>
+ <div class="row"><span>حد الشراء لكل صفقة</span><span>10 USDT</span></div>
+ <div class="row"><span>وقف الخسارة</span><span>1%</span></div>
+ <div class="row"><span>جني الأرباح</span><span>2%</span></div>
+ <div class="row"><span>فترة التهدئة</span><span>30 دقيقة</span></div>
+ <p class="small">العملات: BTC وETH وDOGE · Binance Spot Testnet فقط.</p>
+ <label>مفتاح الحماية</label>
+ <input id="autoToken" type="password" autocomplete="off" placeholder="أدخل مفتاح الحماية">
+ <button onclick="controlAuto('start')">تشغيل التداول الآلي</button>
+ <button class="stop" onclick="controlAuto('stop')">إيقاف التداول الآلي</button>
+ <p id="autoResult" class="muted">التداول الآلي متوقف افتراضياً.</p>
+</div>
+
+<div class="card">
+ <h2>📈 إشارات السوق</h2>
+ <div id="signals">جاري تحميل الإشارات...</div>
+</div>
+
 <div class="card">
  <h2>🛒 التداول اليدوي التجريبي</h2>
-
  <label>العملة</label>
  <select id="tradeSymbol">
   <option value="BTCUSDT">BTC</option>
@@ -64,32 +84,31 @@ footer{text-align:center;color:#8191a8;font-size:12px;padding:18px}
   <option value="DOGEUSDT">DOGE</option>
  </select>
 
- <p>نوع العملية</p>
+ <label>نوع العملية</label>
  <select id="tradeSide" onchange="updateAmountLabel()">
   <option value="BUY">شراء بالمبلغ USDT</option>
   <option value="SELL">بيع بكمية العملة</option>
  </select>
 
- <p id="amountLabel">المبلغ USDT (الحد الأقصى 10)</p>
- <input id="tradeAmount" type="number" min="0" step="any"
-  placeholder="مثال: 5"
-  style="width:100%;padding:14px;border-radius:9px">
+ <p id="amountLabel" class="muted">المبلغ USDT (الحد الأقصى 10)</p>
+ <input id="tradeAmount" type="number" min="0" step="any" placeholder="مثال: 5">
 
- <p>مفتاح الحماية</p>
- <input id="tradeToken" type="password"
-  placeholder="أدخل مفتاح الحماية"
-  autocomplete="off"
-  style="width:100%;padding:14px;border-radius:9px">
+ <label>مفتاح الحماية</label>
+ <input id="tradeToken" type="password" autocomplete="off" placeholder="أدخل مفتاح الحماية">
 
- <button id="tradeBtn" onclick="manualTrade()"
-  style="margin-top:14px">تنفيذ الأمر التجريبي</button>
-
+ <button id="tradeBtn" onclick="manualTrade()">تنفيذ الأمر التجريبي</button>
  <p id="tradeResult" class="muted">لا توجد أوامر جديدة</p>
 </div>
-<button onclick="refreshAll()">تحديث البيانات الآن</button>
+
+<div class="card">
+ <h2>📚 سجل صفقات نكسب 1</h2>
+ <div id="history" class="muted">جاري تحميل السجل...</div>
+</div>
+
+<button class="secondary" onclick="refreshAll()">تحديث البيانات الآن</button>
 
 <footer>
-نكسب 1 · وضع تجريبي فقط · لا توجد أوامر تداول تلقائية
+نكسب 1 · Binance Spot Testnet · التداول بأموال تجريبية فقط
 </footer>
 
 <script>
@@ -97,7 +116,9 @@ const API="https://naksab1-production.up.railway.app";
 let busy=false;
 
 function fmt(n,d=4){
- return Number(n).toLocaleString("en-US",{
+ const x=Number(n);
+ if(!Number.isFinite(x))return "--";
+ return x.toLocaleString("en-US",{
   minimumFractionDigits:d,
   maximumFractionDigits:d
  });
@@ -106,80 +127,170 @@ function fmt(n,d=4){
 async function get(path){
  const r=await fetch(API+path);
  const d=await r.json();
- if(!r.ok || d.success===false) throw new Error("فشل "+path);
+ if(!r.ok || d.success===false){
+  throw new Error(d.error || "فشل الاتصال");
+ }
  return d;
+}
+
+function showPnl(id,n){
+ const el=document.getElementById(id);
+ el.textContent=(n>=0?"+":"")+fmt(n,4)+" USDT";
+ el.className=n>=0?"green":"red";
 }
 
 async function refreshAll(){
  if(busy)return;
  busy=true;
  document.getElementById("status").textContent="جاري تحديث البيانات...";
- try{
-  const results=await Promise.allSettled([
-   get("/api/binance-testnet/balance"),
-   get("/api/binance-testnet/btc-balance"),
-   get("/api/monitor"),
-   get("/api/signals")
-  ]);
 
-  const [usdt,btc,monitor,signals]=results;
+ const paths=[
+  "/api/binance-testnet/balance",
+  "/api/binance-testnet/btc-balance",
+  "/api/monitor",
+  "/api/signals",
+  "/api/binance-testnet/performance",
+  "/api/binance-testnet/my-trades",
+  "/api/auto/status"
+ ];
+
+ const results=await Promise.allSettled(paths.map(get));
+
+ try{
+  const [usdt,btc,monitor,signals,performance,trades,auto]=results;
 
   if(usdt.status==="fulfilled"){
-   document.getElementById("usdt").textContent=
-    fmt(usdt.value.free,4);
+   document.getElementById("usdt").textContent=fmt(usdt.value.free,4);
   }
 
   if(btc.status==="fulfilled"){
-   document.getElementById("btc").textContent=
-    fmt(btc.value.BTC.free,8);
+   document.getElementById("btc").textContent=fmt(btc.value.BTC.free,8);
   }
 
   if(monitor.status==="fulfilled"){
    const m=monitor.value;
-   document.getElementById("price").textContent=
-    "$"+fmt(m.price,2);
-   document.getElementById("position").textContent=
-    fmt(m.value,8);
-   document.getElementById("pnl").textContent=
-    (m.pnl>=0?"+":"")+fmt(m.pnl,8)+" USDT";
-
-   document.getElementById("pnl").className=
-    "value "+(m.pnl>=0?"green":"red");
-
-   document.getElementById("updated").textContent=
-    "آخر تحديث: "+new Date().toLocaleTimeString("ar-SA");
+   document.getElementById("price").textContent="$"+fmt(m.price,2);
+   document.getElementById("qty").textContent=fmt(m.quantity,8);
+   document.getElementById("position").textContent=fmt(m.value,4)+" USDT";
+   showPnl("pnl",Number(m.pnl));
   }
 
   if(signals.status==="fulfilled"){
    document.getElementById("signals").innerHTML=
     signals.value.signals.map(s=>`
-     <div class="card">
-      <h2>${s.symbol}</h2>
-      <div class="price">${fmt(s.price,8)}</div>
-      <p>EMA20: ${fmt(s.ema20,6)}</p>
-      <p>EMA50: ${fmt(s.ema50,6)}</p>
-      <p>RSI: ${fmt(s.rsi,2)}</p>
-      <p class="signal">${s.signal}</p>
+     <div class="row">
+      <span>
+       <b>${s.symbol}</b><br>
+       <span class="small">EMA20 ${fmt(s.ema20,5)} · EMA50 ${fmt(s.ema50,5)} · RSI ${fmt(s.rsi,2)}</span>
+      </span>
+      <span>
+       ${fmt(s.price,6)}<br>
+       <b class="${String(s.signal).toUpperCase()==="BUY"?"green":String(s.signal).toUpperCase()==="SELL"?"red":""}">${s.signal}</b>
+      </span>
      </div>
     `).join("");
   }
 
+  if(performance.status==="fulfilled"){
+   document.getElementById("performance").innerHTML=
+    performance.value.performance.map(p=>`
+     <div class="card">
+      <b>${p.symbol}</b>
+      <div class="row"><span>الكمية التابعة للمشروع</span><span>${fmt(p.quantity,8)}</span></div>
+      <div class="row"><span>متوسط سعر الدخول</span><span>${fmt(p.averageEntry,6)}</span></div>
+      <div class="row"><span>القيمة الحالية</span><span>${fmt(p.currentValue,4)} USDT</span></div>
+      <div class="row"><span>الربح المحقق</span><span>${fmt(p.realizedPnl,4)} USDT</span></div>
+      <div class="row"><span>الربح غير المحقق</span><span>${fmt(p.unrealizedPnl,4)} USDT</span></div>
+      <div class="row"><span>العمولات بعملة USDT</span><span>${fmt(p.fees,6)}</span></div>
+      <div class="row"><b>إجمالي الربح/الخسارة</b><b class="${p.totalPnl>=0?"green":"red"}">${fmt(p.totalPnl,4)} USDT</b></div>
+     </div>
+    `).join("");
+  }else{
+   document.getElementById("performance").textContent="تعذر تحميل الأداء";
+  }
+
+  if(trades.status==="fulfilled"){
+   const all=trades.value.trades.flatMap(group=>
+    group.trades.map(t=>({...t,symbol:group.symbol}))
+   ).sort((a,b)=>b.time-a.time);
+
+   document.getElementById("history").innerHTML=all.length?
+    all.slice(0,30).map(t=>`
+     <div class="row">
+      <span>
+       <b>${t.symbol}</b> · ${t.isBuyer?"شراء":"بيع"}<br>
+       <span class="small">${new Date(t.time).toLocaleString("ar-SA")}</span>
+      </span>
+      <span>
+       ${fmt(t.qty,8)}<br>
+       <span class="small">${fmt(t.quoteQty,4)} USDT</span>
+      </span>
+     </div>
+    `).join(""):"لا توجد صفقات مسجلة للمشروع";
+  }else{
+   document.getElementById("history").textContent="تعذر تحميل سجل الصفقات";
+  }
+
+  if(auto.status==="fulfilled"){
+   const enabled=auto.value.enabled;
+   document.getElementById("autoStatus").textContent=enabled?"يعمل":"متوقف";
+   document.getElementById("autoStatus").className=enabled?"green":"red";
+  }
+
   const ok=results.filter(x=>x.status==="fulfilled").length;
   document.getElementById("status").textContent=
-   ok===4?"متصل · جميع البيانات محدثة ✓":
-   "اتصال جزئي · "+ok+" من 4 خدمات تعمل";
+   ok===7?"متصل · جميع الخدمات تعمل ✓":
+   "اتصال جزئي · "+ok+" من 7 خدمات";
 
- }catch(e){
-  document.getElementById("status").textContent=
-   "تعذر الاتصال: "+e.message;
+  document.getElementById("updated").textContent=
+   "آخر تحديث: "+new Date().toLocaleTimeString("ar-SA");
+
  }finally{
   busy=false;
  }
 }
+
+async function controlAuto(action){
+ const token=document.getElementById("autoToken").value.trim();
+ const result=document.getElementById("autoResult");
+
+ if(!token){
+  result.textContent="أدخل مفتاح الحماية أولاً";
+  return;
+ }
+
+ if(!confirm(action==="start"?
+  "تأكيد تشغيل التداول الآلي على Testnet؟":
+  "تأكيد إيقاف التداول الآلي؟"))return;
+
+ try{
+  const r=await fetch(API+"/api/auto/"+action,{
+   method:"POST",
+   headers:{
+    "Content-Type":"application/json",
+    "Authorization":"Bearer "+token
+   },
+   body:JSON.stringify({})
+  });
+
+  const d=await r.json();
+  if(!r.ok || !d.success)throw new Error(d.error||"تعذر تنفيذ الطلب");
+
+  result.textContent=action==="start"?
+   "تم تشغيل التداول الآلي على Testnet":
+   "تم إيقاف التداول الآلي";
+
+  document.getElementById("autoToken").value="";
+  await refreshAll();
+ }catch(e){
+  result.textContent="خطأ: "+e.message;
+ }
+}
+
 function updateAmountLabel(){
  const side=document.getElementById("tradeSide").value;
  document.getElementById("amountLabel").textContent=
- side==="BUY"?"المبلغ USDT (الحد الأقصى 10)":"كمية العملة المراد بيعها";
+  side==="BUY"?"المبلغ USDT (الحد الأقصى 10)":"كمية العملة التابعة للمشروع المراد بيعها";
 }
 
 async function manualTrade(){
@@ -190,15 +301,20 @@ async function manualTrade(){
  const side=document.getElementById("tradeSide").value;
  const amount=Number(document.getElementById("tradeAmount").value);
 
- if(!token || !Number.isFinite(amount) || amount<=0){
-  result.textContent="أدخل مفتاح الحماية ومبلغاً صحيحاً";
+ if(!token||!Number.isFinite(amount)||amount<=0){
+  result.textContent="أدخل مفتاح الحماية وقيمة صحيحة";
   return;
  }
 
- if(!confirm("تأكيد تنفيذ أمر "+side+" على "+symbol+" في Testnet؟"))return;
+ if(side==="BUY"&&amount>10){
+  result.textContent="الحد الأقصى للشراء 10 USDT";
+  return;
+ }
+
+ if(!confirm("تأكيد "+(side==="BUY"?"الشراء":"البيع")+" على "+symbol+" في Testnet؟"))return;
 
  btn.disabled=true;
- result.textContent="جاري إرسال الأمر...";
+ result.textContent="جاري تنفيذ الأمر...";
 
  try{
   const r=await fetch(API+"/api/binance-testnet/manual-order",{
@@ -214,9 +330,8 @@ async function manualTrade(){
   });
 
   const d=await r.json();
-
-  if(!r.ok || !d.success){
-   throw new Error(d.error || JSON.stringify(d.binanceError || d));
+  if(!r.ok||!d.success){
+   throw new Error(d.error||d.binanceError?.msg||"فشل الأمر");
   }
 
   result.textContent=
@@ -224,14 +339,15 @@ async function manualTrade(){
    " · الحالة: "+d.status;
 
   document.getElementById("tradeToken").value="";
+  document.getElementById("tradeAmount").value="";
   await refreshAll();
-
  }catch(e){
   result.textContent="فشل الأمر: "+e.message;
  }finally{
   btn.disabled=false;
  }
 }
+
 refreshAll();
 setInterval(refreshAll,15000);
 </script>
