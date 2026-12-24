@@ -631,6 +631,73 @@ app.get("/api/monitor", async (req, res) => {
   }
 });
 
+app.get("/api/binance-testnet/trades", async (req, res) => {
+  try {
+    const key = process.env.BINANCE_API_KEY;
+    const secret = process.env.BINANCE_API_SECRET;
+
+    if (!key || !secret) {
+      return res.status(503).json({
+        success: false,
+        error: "Missing API keys"
+      });
+    }
+
+    const symbols = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
+
+    const results = await Promise.all(
+      symbols.map(async symbol => {
+        const params = new URLSearchParams({
+          symbol,
+          limit: "100",
+          timestamp: Date.now().toString(),
+          recvWindow: "5000"
+        });
+
+        const query = params.toString();
+        const signature = crypto
+          .createHmac("sha256", secret)
+          .update(query)
+          .digest("hex");
+
+        const response = await fetch(
+          `https://testnet.binance.vision/api/v3/allOrders?${query}&signature=${signature}`,
+          {
+            headers: {
+              "X-MBX-APIKEY": key
+            }
+          }
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(
+            `${symbol}: ${data.msg || "Binance error"}`
+          );
+        }
+
+        return {
+          symbol,
+          orders: data.filter(order => order.status === "FILLED")
+        };
+      })
+    );
+
+    res.json({
+      success: true,
+      mode: "TESTNET",
+      trades: results
+    });
+
+  } catch (e) {
+    res.status(500).json({
+      success: false,
+      error: e.message
+    });
+  }
+});
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Naksab 1 running on port ${PORT}`);
 });
