@@ -526,16 +526,32 @@ app.post("/api/binance-testnet/manual-order", async (req, res) => {
       });
     }
 
-    res.json({
-      success: true,
-      mode: "TESTNET",
-      symbol: data.symbol,
-      side: data.side,
-      orderId: data.orderId,
-      status: data.status,
-      executedQty: data.executedQty,
-      cummulativeQuoteQty: data.cummulativeQuoteQty
-    });
+   const fills = (data.fills || []).map(fill => ({
+  price: Number(fill.price),
+  qty: Number(fill.qty),
+  commission: Number(fill.commission),
+  commissionAsset: fill.commissionAsset
+}));
+
+const totalCommission = fills.reduce(
+  (sum, fill) => sum + fill.commission,
+  0
+);
+
+res.json({
+  success: true,
+  mode: "TESTNET",
+  symbol: data.symbol,
+  side: data.side,
+  orderId: data.orderId,
+  status: data.status,
+  executedQty: data.executedQty,
+  cummulativeQuoteQty: data.cummulativeQuoteQty,
+  averagePrice: Number(data.cummulativeQuoteQty) /
+    Number(data.executedQty || 1),
+  fills,
+  totalCommission
+});
 
   } catch (e) {
     res.status(500).json({
