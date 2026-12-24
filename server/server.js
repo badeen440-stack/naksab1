@@ -628,7 +628,8 @@ app.get("/api/monitor", async (req, res) => {
     const btc = account.balances.find(x => x.asset === "BTC");
     const qty = Number(btc?.free || 0) + Number(btc?.locked || 0);
     const price = Number(ticker.price);
-    const value = qty * price;
+   const value = qty * price;
+const pnl = 0;
 
     res.json({
       success: true,
@@ -636,7 +637,8 @@ app.get("/api/monitor", async (req, res) => {
       symbol: "BTCUSDT",
       price,
       quantity: qty,
-      value
+      value,
+      pnl
     });
 
   } catch (e) {
