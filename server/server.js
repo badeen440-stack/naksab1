@@ -573,30 +573,64 @@ app.get("/api/binance-testnet/btc-balance", async (req, res) => {
     res.status(500).json({ success: false, error: e.message });
   }
 });
+
 app.get("/api/monitor", async (req, res) => {
   try {
-    const r = await fetch(
-      "https://testnet.binance.vision/api/v3/ticker/price?symbol=BTCUSDT"
-    );
-    const d = await r.json();
+    const base = "https://testnet.binance.vision";
+    const key = process.env.BINANCE_API_KEY;
+    const secret = process.env.BINANCE_API_SECRET;
 
-    const price = Number(d.price);
-    const qty = 0.00021000;
-    const cost = 9.85972260;
-    const value = price * qty;
+    const params = new URLSearchParams({
+      timestamp: Date.now().toString(),
+      recvWindow: "5000"
+    });
+
+    const query = params.toString();
+    const signature = crypto
+      .createHmac("sha256", secret)
+      .update(query)
+      .digest("hex");
+
+    const [accountResponse, priceResponse] = await Promise.all([
+      fetch(`${base}/api/v3/account?${query}&signature=${signature}`, {
+        headers: { "X-MBX-APIKEY": key }
+      }),
+      fetch(`${base}/api/v3/ticker/price?symbol=BTCUSDT`)
+    ]);
+
+    const account = await accountResponse.json();
+    const ticker = await priceResponse.json();
+
+    if (!accountResponse.ok) {
+      return res.status(accountResponse.status).json(account);
+    }
+
+    if (!priceResponse.ok) {
+      return res.status(priceResponse.status).json(ticker);
+    }
+
+    const btc = account.balances.find(x => x.asset === "BTC");
+    const qty = Number(btc?.free || 0) + Number(btc?.locked || 0);
+    const price = Number(ticker.price);
+    const value = qty * price;
 
     res.json({
       success: true,
+      mode: "TESTNET",
       symbol: "BTCUSDT",
       price,
       quantity: qty,
-      value,
-      pnl: value - cost
+      value
     });
+
   } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
+    res.status(500).json({
+      success: false,
+      error: e.message
+    });
   }
 });
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Naksab 1 running on port ${PORT}`);
 });
