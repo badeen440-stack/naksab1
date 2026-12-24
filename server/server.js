@@ -5,38 +5,20 @@ const crypto = require("crypto");
 const { getSignals } = require("./engine");
 
 const app = express();
-
 app.use(cors());
 app.use(express.json());
 
-app.get("/", (req, res) => {
-  res.json({
-    name: "Naksab 1",
-    status: "online",
-    message: "Trading engine server is running"
-  });
-});
+const BASE = "https://testnet.binance.vision";
+const SYMBOLS = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
+const LEGACY = new Set(["7604410", "7758007"]);
+const MAX_BUY = 10;
+const STOP_LOSS = 1;
+const TAKE_PROFIT = 2;
+const COOLDOWN = 30 * 60 * 1000;
 
-app.get("/api/status", (req, res) => {
-  res.json({
-    connected: true,
-    engine: "Naksab 1",
-    symbols: ["BTCUSDT", "ETHUSDT", "DOGEUSDT"]
-  });
-});
-
-app.get("/api/signals", async (req, res) => {
-  try {
-    const signals = await getSignals();
-    res.json({ success: true, signals });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
-  }
-});
-
+let autoEnabled = false;
+let autoBusy = false;
+const inFlight = new Set();
 let demoState = {
   balance: 10000,
   positions: {},
@@ -44,875 +26,531 @@ let demoState = {
   updatedAt: null
 };
 
-app.post("/api/demo-state", (req, res) => {
-  const d = req.body;
-  if (!d || typeof d.balance !== "number" ||
-      !d.positions || typeof d.positions !== "object" ||
-      !Array.isArray(d.history)) {
-    return res.status(400).json({success:false});
-  }
-  demoState = {...d, updatedAt: new Date().toISOString()};
-  res.json({success:true});
-});
+function auth(req) {
+  const token = process.env.DEMO_ORDER_TOKEN;
+  return !!token && req.headers.authorization === `Bearer ${token}`;
+}
 
-app.get("/api/demo-state", (req, res) => {
-  res.json({success:true, ...demoState});
-});
-app.get("/api/binance-testnet/check", async (req, res) => {
+function credentials() {
   const key = process.env.BINANCE_API_KEY;
   const secret = process.env.BINANCE_API_SECRET;
+  if (!key || !secret) throw new Error("Binance API keys missing");
+  return { key, secret };
+}
 
-  if (!key || !secret) {
-    return res.status(503).json({
-      success: false,
-      error: "API keys missing"
-    });
+async function binance(method, path, values = {}, signed = false) {
+  const { key, secret } = credentials();
+  const params = new URLSearchParams();
+
+  for (const [k, v] of Object.entries(values)) {
+    if (v !== undefined && v !== null) params.set(k, String(v));
   }
 
-  try {
-    const params = new URLSearchParams({
-      omitZeroBalances: "true",
-      recvWindow: "5000",
-      timestamp: Date.now().toString()
+  if (signed) {
+    params.set("recvWindow", "5000");
+    params.set("timestamp", String(Date.now()));
+    const q = params.toString();
+    const sig = crypto.createHmac("sha256", secret).update(q).digest("hex");
+
+    const url = `${BASE}${path}${method === "GET" ? "?" + q + "&signature=" + sig : ""}`;
+
+    const response = await fetch(url, {
+      method,
+      headers: {
+        "X-MBX-APIKEY": key,
+        ...(method === "POST" ? {
+          "Content-Type": "application/x-www-form-urlencoded"
+        } : {})
+      },
+      ...(method === "POST" ? {
+        body: q + "&signature=" + sig
+      } : {})
     });
 
-    const query = params.toString();
-    const signature = crypto
-      .createHmac("sha256", secret)
-      .update(query)
-      .digest("hex");
-
-    const response = await fetch(
-      `https://testnet.binance.vision/api/v3/account?${query}&signature=${signature}`,
-      { headers: { "X-MBX-APIKEY": key } }
-    );
-
     const data = await response.json();
+    if (!response.ok) throw new Error(data.msg || `Binance error ${response.status}`);
+    return data;
+  }
 
+  const q = params.toString();
+  const response = await fetch(`${BASE}${path}${q ? "?" + q : ""}`, {
+    headers: { "X-MBX-APIKEY": key }
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.msg || `Binance error ${response.status}`);
+  return data;
+}
 
+app.get("/", (req, res) => {
+  res.json({
+    name: "Naksab 1",
+    status: "online",
+    network: "Binance Spot Testnet"
+  });
+});
 
-    if (!response.ok) {
-      return res.status(response.status).json({
-        success: false,
-        error: data.msg || "Binance connection failed"
-      });
-    }
+app.get("/api/status", (req, res) => {
+  res.json({
+    connected: true,
+    engine: "Naksab 1",
+    network: "TESTNET",
+    autoEnabled,
+    symbols: SYMBOLS
+  });
+});
 
+app.get("/api/signals", async (req, res) => {
+  try {
+    res.json({ success: true, signals: await getSignals() });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.get("/api/binance-testnet/check", async (req, res) => {
+  try {
+    const account = await binance("GET", "/api/v3/account", {
+      omitZeroBalances: "true"
+    }, true);
     res.json({
       success: true,
       network: "Binance Spot Testnet",
-      canTrade: data.canTrade,
-      assetsWithBalance: (data.balances || []).length
+      canTrade: account.canTrade,
+      assetsWithBalance: (account.balances || []).length
     });
-
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
   }
 });
+
 app.get("/api/binance-testnet/balance", async (req, res) => {
   try {
-    const params = new URLSearchParams({
-      recvWindow: "5000",
-      timestamp: Date.now().toString()
-    });
-
-    const query = params.toString();
-    const signature = crypto
-      .createHmac("sha256", process.env.BINANCE_API_SECRET)
-      .update(query)
-      .digest("hex");
-
-    const response = await fetch(
-      `https://testnet.binance.vision/api/v3/account?${query}&signature=${signature}`,
-      { headers: { "X-MBX-APIKEY": process.env.BINANCE_API_KEY } }
-    );
-
-    const data = await response.json();
-    if (!response.ok) {
-      return res.status(response.status).json(data);
-    }
-
-    const usdt = data.balances.find(x => x.asset === "USDT");
-
+    const account = await binance("GET", "/api/v3/account", {}, true);
+    const usdt = account.balances.find(x => x.asset === "USDT") || {};
     res.json({
       success: true,
       asset: "USDT",
-      free: usdt.free,
-      locked: usdt.locked
+      free: Number(usdt.free || 0),
+      locked: Number(usdt.locked || 0)
     });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
 });
 
-app.post("/api/binance-testnet/buy", async (req, res) => {
-  try {
-    if (req.headers.authorization !== `Bearer ${process.env.DEMO_ORDER_TOKEN}`) {
-      return res.status(401).json({ success: false, error: "Unauthorized" });
-    }
-
-    const symbol = req.body.symbol || "BTCUSDT";
-
-    if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol)) {
-      return res.status(400).json({ success: false, error: "Invalid symbol" });
-    }
-
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
-
-    if (!key || !secret) {
-      return res.status(503).json({ success: false, error: "Missing API keys" });
-    }
-
-    const params = new URLSearchParams({
-      symbol,
-      side: "BUY",
-      type: "MARKET",
-      quoteOrderQty: "10",
-      recvWindow: "5000",
-      timestamp: Date.now().toString()
-    });
-
-    const query = params.toString();
-
-    const signature = crypto
-      .createHmac("sha256", secret)
-      .update(query)
-      .digest("hex");
-
-    const response = await fetch(
-      "https://testnet.binance.vision/api/v3/order/test",
-      {
-        method: "POST",
-        headers: {
-          "X-MBX-APIKEY": key,
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: query + "&signature=" + signature
-      }
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        success: false,
-        binanceError: data
-      });
-    }
-
-    res.json({
-      success: true,
-      mode: "DRY RUN",
-      symbol,
-      amount: "10 USDT",
-      message: "Order validation successful. No trade executed."
-    });
-
-  } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
-
-    
-app.post("/api/binance-testnet/execute-buy", async (req, res) => {
-  try {
-    if (req.headers.authorization !== `Bearer ${process.env.DEMO_ORDER_TOKEN}`) {
-      return res.status(401).json({ success: false, error: "Unauthorized" });
-    }
-
-    if (req.body.confirm !== "BUY_BTC_TESTNET_0.00021000") {
-      return res.status(400).json({ success: false, error: "Confirmation required" });
-    }
-
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
-
-    if (!key || !secret) {
-      return res.status(503).json({ success: false, error: "Missing API keys" });
-    }
-
-    const params = new URLSearchParams({
-      symbol: "BTCUSDT",
-      side: "BUY",
-      type: "MARKET",
-      quantity: "0.00021000",
-      recvWindow: "5000",
-      timestamp: Date.now().toString()
-    });
-
-    const query = params.toString();
-    const signature = crypto.createHmac("sha256", secret)
-      .update(query).digest("hex");
-
-    const response = await fetch(
-      "https://testnet.binance.vision/api/v3/order",
-      {
-        method: "POST",
-        headers: {
-          "X-MBX-APIKEY": key,
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: query + "&signature=" + signature
-      }
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        success: false,
-        binanceError: data
-      });
-    }
-
-    res.json({
-      success: true,
-      mode: "TESTNET",
-      symbol: data.symbol,
-      orderId: data.orderId,
-      status: data.status,
-      executedQty: data.executedQty,
-      cummulativeQuoteQty: data.cummulativeQuoteQty
-    });
-
-  } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
-
-  
-
-app.post("/api/binance-testnet/manual-order", async (req, res) => {
-  try {
-    const token = process.env.DEMO_ORDER_TOKEN;
-
-    if (!token || req.headers.authorization !== `Bearer ${token}`) {
-      return res.status(401).json({
-        success: false,
-        error: "Unauthorized"
-      });
-    }
-
-    const { symbol, side, amount, confirm } = req.body;
-
-    if (confirm !== "NAKSAB1_MANUAL_TESTNET") {
-      return res.status(400).json({
-        success: false,
-        error: "Confirmation required"
-      });
-    }
-
-    if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol) ||
-        !["BUY", "SELL"].includes(side)) {
-      return res.status(400).json({
-        success: false,
-        error: "Invalid order"
-      });
-    }
-
-    const value = Number(amount);
-
-    if (!Number.isFinite(value) || value <= 0) {
-      return res.status(400).json({
-        success: false,
-        error: "Invalid amount"
-      });
-    }
-
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
-
-    if (!key || !secret) {
-      return res.status(503).json({
-        success: false,
-        error: "Missing API keys"
-      });
-    }
-
-    const base = "https://testnet.binance.vision";
-
-    const signedRequest = async (endpoint, values) => {
-      const p = new URLSearchParams({
-        ...values,
-        recvWindow: "5000",
-        timestamp: Date.now().toString()
-      });
-
-      const q = p.toString();
-
-      const sig = crypto.createHmac("sha256", secret)
-        .update(q)
-        .digest("hex");
-
-      return fetch(`${base}${endpoint}?${q}&signature=${sig}`, {
-        method: "POST",
-        headers: {
-          "X-MBX-APIKEY": key
-        }
-      });
-    };
-
-    const infoResponse = await fetch(
-      `${base}/api/v3/exchangeInfo?symbol=${symbol}`
-    );
-
-    const info = await infoResponse.json();
-
-    if (!infoResponse.ok) {
-      return res.status(infoResponse.status).json(info);
-    }
-
-    const market = info.symbols?.[0];
-
-    if (!market || market.status !== "TRADING") {
-      return res.status(400).json({
-        success: false,
-        error: "Symbol unavailable"
-      });
-    }
-
-    const filters = market.filters || [];
-
-    const lot =
-      filters.find(f =>
-        f.filterType === "MARKET_LOT_SIZE" &&
-        Number(f.stepSize) > 0
-      ) ||
-      filters.find(f => f.filterType === "LOT_SIZE");
-
-    if (!lot) {
-      return res.status(400).json({
-        success: false,
-        error: "Quantity rules unavailable"
-      });
-    }
-
-    const tickerResponse = await fetch(
-      `${base}/api/v3/ticker/price?symbol=${symbol}`
-    );
-
-    const ticker = await tickerResponse.json();
-
-    if (!tickerResponse.ok) {
-      return res.status(tickerResponse.status).json(ticker);
-    }
-
-    const price = Number(ticker.price);
-    const params = {
-      symbol,
-      side,
-      type: "MARKET"
-    };
-
-    if (side === "BUY") {
-      if (value > 10) {
-        return res.status(400).json({
-          success: false,
-          error: "Maximum buy is 10 USDT"
-        });
-      }
-
-      const quoteAmount = Number(value.toFixed(2));
-
-      if (quoteAmount <= 0) {
-        return res.status(400).json({
-          success: false,
-          error: "Invalid USDT amount"
-        });
-      }
-
-      params.quoteOrderQty = quoteAmount.toFixed(2);
-
-    } else {
-      const asset = symbol.replace("USDT", "");
-
-      const accountParams = new URLSearchParams({
-        timestamp: Date.now().toString(),
-        recvWindow: "5000"
-      });
-
-      const aq = accountParams.toString();
-
-      const asig = crypto.createHmac("sha256", secret)
-        .update(aq)
-        .digest("hex");
-
-      const accountResponse = await fetch(
-        `${base}/api/v3/account?${aq}&signature=${asig}`,
-        {
-          headers: {
-            "X-MBX-APIKEY": key
-          }
-        }
-      );
-
-      const account = await accountResponse.json();
-
-      if (!accountResponse.ok) {
-        return res.status(accountResponse.status).json(account);
-      }
-
-      const holding = account.balances.find(
-        x => x.asset === asset
-      );
-
-      const free = Number(holding?.free || 0);
-
-      if (value > free) {
-        return res.status(400).json({
-          success: false,
-          error: "Insufficient balance"
-        });
-      }
-
-      const step = Number(lot.stepSize);
-      const precision = (lot.stepSize.split(".")[1] || "")
-        .replace(/0+$/, "").length;
-
-      const quantity =
-        Math.floor((value + step * 0.0000001) / step) * step;
-
-      const minQty = Number(lot.minQty);
-      const notional = quantity * price;
-
-      if (quantity < minQty || quantity <= 0) {
-        return res.status(400).json({
-          success: false,
-          error: "Quantity below Binance minimum"
-        });
-      }
-
-      if (notional > 10) {
-        return res.status(400).json({
-          success: false,
-          error: "Maximum sell value is 10 USDT"
-        });
-      }
-
-      const minNotionalFilter = filters.find(
-        f => f.filterType === "NOTIONAL" ||
-             f.filterType === "MIN_NOTIONAL"
-      );
-
-      const minNotional = Number(
-        minNotionalFilter?.minNotional || 0
-      );
-
-      if (notional < minNotional) {
-        return res.status(400).json({
-          success: false,
-          error: `Minimum order value is ${minNotional} USDT`
-        });
-      }
-
-      params.quantity = quantity.toFixed(precision);
-    }
-
-    const response = await signedRequest(
-      "/api/v3/order",
-      params
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      return res.status(response.status).json({
-        success: false,
-        binanceError: data
-      });
-    }
-
-   const fills = (data.fills || []).map(fill => ({
-  price: Number(fill.price),
-  qty: Number(fill.qty),
-  commission: Number(fill.commission),
-  commissionAsset: fill.commissionAsset
-}));
-
-const totalCommission = fills.reduce(
-  (sum, fill) => sum + fill.commission,
-  0
-);
-
-res.json({
-  success: true,
-  mode: "TESTNET",
-  symbol: data.symbol,
-  side: data.side,
-  orderId: data.orderId,
-  status: data.status,
-  executedQty: data.executedQty,
-  cummulativeQuoteQty: data.cummulativeQuoteQty,
-  averagePrice: Number(data.cummulativeQuoteQty) /
-    Number(data.executedQty || 1),
-  fills,
-  totalCommission
-});
-
-  } catch (e) {
-    res.status(500).json({
-      success: false,
-      error: e.message
-    });
-  }
-});
-
-
-  
-
-const PORT = process.env.PORT || 3000;
 app.get("/api/binance-testnet/btc-balance", async (req, res) => {
   try {
-    const p = new URLSearchParams({
-      timestamp: Date.now().toString(),
-      recvWindow: "5000"
-    });
-    const q = p.toString();
-    const sig = crypto.createHmac("sha256", process.env.BINANCE_API_SECRET)
-      .update(q).digest("hex");
-
-    const r = await fetch(
-      `https://testnet.binance.vision/api/v3/account?${q}&signature=${sig}`,
-      { headers: { "X-MBX-APIKEY": process.env.BINANCE_API_KEY } }
-    );
-
-    const d = await r.json();
-    if (!r.ok) return res.status(r.status).json(d);
-
-    const btc = d.balances.find(x => x.asset === "BTC");
-    res.json({ success: true, BTC: btc || { free: "0", locked: "0" } });
+    const account = await binance("GET", "/api/v3/account", {}, true);
+    const btc = account.balances.find(x => x.asset === "BTC") || {
+      free: "0", locked: "0"
+    };
+    res.json({ success: true, BTC: btc });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
 });
 
-app.get("/api/monitor", async (req, res) => {
-  try {
-    const base = "https://testnet.binance.vision";
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
+// Orders are considered Naksab 1 orders only if their client ID has N1_
+// or they are the two previously confirmed BTC test orders.
+async function projectTrades(symbol) {
+  const orders = await binance("GET", "/api/v3/allOrders", {
+    symbol, limit: 1000
+  }, true);
 
-    const params = new URLSearchParams({
-      timestamp: Date.now().toString(),
-      recvWindow: "5000"
-    });
+  const ownedOrders = orders.filter(o =>
+    String(o.clientOrderId || "").startsWith("N1_") ||
+    (symbol === "BTCUSDT" && LEGACY.has(String(o.orderId)))
+  );
 
-    const query = params.toString();
-    const signature = crypto
-      .createHmac("sha256", secret)
-      .update(query)
-      .digest("hex");
+  const ids = new Set(ownedOrders.map(o => String(o.orderId)));
+  if (!ids.size) return [];
 
-    const [accountResponse, priceResponse] = await Promise.all([
-      fetch(`${base}/api/v3/account?${query}&signature=${signature}`, {
-        headers: { "X-MBX-APIKEY": key }
-      }),
-      fetch(`${base}/api/v3/ticker/price?symbol=BTCUSDT`)
-    ]);
+  const trades = await binance("GET", "/api/v3/myTrades", {
+    symbol, limit: 1000
+  }, true);
 
-    const account = await accountResponse.json();
-    const ticker = await priceResponse.json();
+  return trades
+    .filter(t => ids.has(String(t.orderId)))
+    .sort((a, b) => a.time - b.time);
+}
 
-    if (!accountResponse.ok) {
-      return res.status(accountResponse.status).json(account);
+function accountSymbolTrades(trades, symbol) {
+  const baseAsset = symbol.replace("USDT", "");
+  let quantity = 0;
+  let cost = 0;
+  let realizedPnl = 0;
+  let usdtFees = 0;
+  const feesByAsset = {};
+
+  for (const t of trades) {
+    const qty = Number(t.qty);
+    const quote = Number(t.quoteQty);
+    const fee = Number(t.commission);
+    const feeAsset = t.commissionAsset;
+
+    feesByAsset[feeAsset] = (feesByAsset[feeAsset] || 0) + fee;
+
+    if (feeAsset === "USDT") usdtFees += fee;
+
+    if (t.isBuyer) {
+      const netQty = qty - (feeAsset === baseAsset ? fee : 0);
+      const totalCost = quote + (feeAsset === "USDT" ? fee : 0);
+      quantity += netQty;
+      cost += totalCost;
+    } else {
+      const soldQty = qty + (feeAsset === baseAsset ? fee : 0);
+      const avgCost = quantity > 0 ? cost / quantity : 0;
+      const usedQty = Math.min(soldQty, quantity);
+      const proceeds = quote - (feeAsset === "USDT" ? fee : 0);
+
+      if (soldQty > 0) {
+        realizedPnl += proceeds * (usedQty / soldQty) - avgCost * usedQty;
+      }
+
+      quantity -= usedQty;
+      cost -= avgCost * usedQty;
+
+      if (quantity < 1e-12) {
+        quantity = 0;
+        cost = 0;
+      }
     }
-
-    if (!priceResponse.ok) {
-      return res.status(priceResponse.status).json(ticker);
-    }
-
-    const btc = account.balances.find(x => x.asset === "BTC");
-    const qty = Number(btc?.free || 0) + Number(btc?.locked || 0);
-    const price = Number(ticker.price);
-   const value = qty * price;
-const pnl = 0;
-
-    res.json({
-      success: true,
-      mode: "TESTNET",
-      symbol: "BTCUSDT",
-      price,
-      quantity: qty,
-      value,
-      pnl
-    });
-
-  } catch (e) {
-    res.status(500).json({
-      success: false,
-      error: e.message
-    });
   }
-});
 
-app.get("/api/binance-testnet/trades", async (req, res) => {
+  return {
+    quantity: Math.max(0, quantity),
+    averageEntry: quantity > 0 ? cost / quantity : 0,
+    investedValue: Math.max(0, cost),
+    realizedPnl,
+    usdtFees,
+    feesByAsset
+  };
+}
+
+async function performanceData() {
+  return Promise.all(SYMBOLS.map(async symbol => {
+    const trades = await projectTrades(symbol);
+    const p = accountSymbolTrades(trades, symbol);
+    const ticker = await binance("GET", "/api/v3/ticker/price", { symbol });
+    const currentPrice = Number(ticker.price);
+    const currentValue = p.quantity * currentPrice;
+    const unrealizedPnl = currentValue - p.investedValue;
+
+    return {
+      symbol,
+      quantity: p.quantity,
+      averageEntry: p.averageEntry,
+      currentPrice,
+      investedValue: p.investedValue,
+      currentValue,
+      realizedPnl: p.realizedPnl,
+      unrealizedPnl,
+      fees: p.usdtFees,
+      feesByAsset: p.feesByAsset,
+      totalPnl: p.realizedPnl + unrealizedPnl
+    };
+  }));
+}
+
+app.get("/api/binance-testnet/performance", async (req, res) => {
   try {
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
-
-    if (!key || !secret) {
-      return res.status(503).json({
-        success: false,
-        error: "Missing API keys"
-      });
-    }
-
-    const symbols = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
-
-    const results = await Promise.all(
-      symbols.map(async symbol => {
-        const params = new URLSearchParams({
-          symbol,
-          limit: "100",
-          timestamp: Date.now().toString(),
-          recvWindow: "5000"
-        });
-
-        const query = params.toString();
-        const signature = crypto
-          .createHmac("sha256", secret)
-          .update(query)
-          .digest("hex");
-
-        const response = await fetch(
-          `https://testnet.binance.vision/api/v3/allOrders?${query}&signature=${signature}`,
-          {
-            headers: {
-              "X-MBX-APIKEY": key
-            }
-          }
-        );
-
-        const data = await response.json();
-
-        if (!response.ok) {
-          throw new Error(
-            `${symbol}: ${data.msg || "Binance error"}`
-          );
-        }
-
-        return {
-          symbol,
-          orders: data.filter(order => order.status === "FILLED")
-        };
-      })
-    );
-
     res.json({
       success: true,
       mode: "TESTNET",
-      trades: results
+      performance: await performanceData()
     });
-
   } catch (e) {
-    res.status(500).json({
-      success: false,
-      error: e.message
-    });
+    res.status(500).json({ success: false, error: e.message });
   }
 });
 
 app.get("/api/binance-testnet/my-trades", async (req, res) => {
   try {
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
-
-    if (!key || !secret) {
-      return res.status(503).json({
-        success: false,
-        error: "Missing API keys"
-      });
-    }
-
-    const symbols = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
-
-    const results = await Promise.all(
-      symbols.map(async symbol => {
-        const params = new URLSearchParams({
-          symbol,
-          limit: "1000",
-          timestamp: Date.now().toString(),
-          recvWindow: "5000"
-        });
-
-        const query = params.toString();
-        const signature = crypto
-          .createHmac("sha256", secret)
-          .update(query)
-          .digest("hex");
-
-        const response = await fetch(
-          `https://testnet.binance.vision/api/v3/myTrades?${query}&signature=${signature}`,
-          {
-            headers: {
-              "X-MBX-APIKEY": key
-            }
-          }
-        );
-
-        const data = await response.json();
-
-        if (!response.ok) {
-          throw new Error(
-            `${symbol}: ${data.msg || "Binance error"}`
-          );
-        }
-
-        return {
-          symbol,
-          trades: data.map(trade => ({
-            id: trade.id,
-            orderId: trade.orderId,
-            price: trade.price,
-            qty: trade.qty,
-            quoteQty: trade.quoteQty,
-            commission: trade.commission,
-            commissionAsset: trade.commissionAsset,
-            isBuyer: trade.isBuyer,
-            time: trade.time
-          }))
-        };
-      })
-    );
-
-    res.json({
-      success: true,
-      mode: "TESTNET",
-      trades: results
-    });
-
+    const results = await Promise.all(SYMBOLS.map(async symbol => {
+      const trades = await projectTrades(symbol);
+      return {
+        symbol,
+        trades: trades.map(t => ({
+          id: t.id,
+          orderId: t.orderId,
+          price: t.price,
+          qty: t.qty,
+          quoteQty: t.quoteQty,
+          commission: t.commission,
+          commissionAsset: t.commissionAsset,
+          isBuyer: t.isBuyer,
+          time: t.time
+        }))
+      };
+    }));
+    res.json({ success: true, mode: "TESTNET", trades: results });
   } catch (e) {
-    res.status(500).json({
-      success: false,
-      error: e.message
-    });
+    res.status(500).json({ success: false, error: e.message });
   }
 });
-app.get("/api/binance-testnet/performance", async (req, res) => {
+
+app.get("/api/binance-testnet/trades", async (req, res) => {
   try {
-    const key = process.env.BINANCE_API_KEY;
-    const secret = process.env.BINANCE_API_SECRET;
+    const results = await Promise.all(SYMBOLS.map(async symbol => {
+      const orders = await binance("GET", "/api/v3/allOrders", {
+        symbol, limit: 1000
+      }, true);
+      return {
+        symbol,
+        orders: orders.filter(o =>
+          String(o.clientOrderId || "").startsWith("N1_") ||
+          (symbol === "BTCUSDT" && LEGACY.has(String(o.orderId)))
+        )
+      };
+    }));
+    res.json({ success: true, mode: "TESTNET", trades: results });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
 
-    if (!key || !secret) {
-      return res.status(503).json({
-        success: false,
-        error: "Missing API keys"
-      });
+async function placeMarketOrder(symbol, side, amount, kind = "manual") {
+  if (!SYMBOLS.includes(symbol)) throw new Error("Invalid symbol");
+  if (!["BUY", "SELL"].includes(side)) throw new Error("Invalid side");
+
+  const info = await binance("GET", "/api/v3/exchangeInfo", { symbol });
+  const market = info.symbols?.[0];
+  if (!market || market.status !== "TRADING") throw new Error("Symbol unavailable");
+
+  const filters = market.filters || [];
+  const lot = filters.find(f => f.filterType === "MARKET_LOT_SIZE" && Number(f.stepSize) > 0)
+    || filters.find(f => f.filterType === "LOT_SIZE");
+  if (!lot) throw new Error("Quantity rules unavailable");
+
+  const clientOrderId = `N1_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+  const params = {
+    symbol,
+    side,
+    type: "MARKET",
+    newOrderRespType: "FULL",
+    newClientOrderId: clientOrderId
+  };
+
+  if (side === "BUY") {
+    const quote = Number(amount);
+    if (!Number.isFinite(quote) || quote <= 0 || quote > MAX_BUY) {
+      throw new Error("Buy amount must be between 0 and 10 USDT");
+    }
+    params.quoteOrderQty = quote.toFixed(2);
+  } else {
+    const position = accountSymbolTrades(await projectTrades(symbol), symbol);
+    const qty = Number(amount);
+    if (!Number.isFinite(qty) || qty <= 0) throw new Error("Invalid sell quantity");
+    if (qty > position.quantity + 1e-12) {
+      throw new Error("Sell quantity exceeds Naksab 1 owned quantity");
     }
 
-    const symbols = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
+    const ticker = await binance("GET", "/api/v3/ticker/price", { symbol });
+    const price = Number(ticker.price);
+    if (kind === "manual" && qty * price > 10.01) {
+      throw new Error("Manual sell maximum is 10 USDT per order");
+    }
 
-    const results = await Promise.all(
-      symbols.map(async symbol => {
-        const params = new URLSearchParams({
-          symbol,
-          limit: "1000",
-          timestamp: Date.now().toString(),
-          recvWindow: "5000"
-        });
+    const step = Number(lot.stepSize);
+    const precision = (lot.stepSize.split(".")[1] || "").replace(/0+$/, "").length;
+    const rounded = Math.floor((qty + step * 1e-8) / step) * step;
+    if (rounded <= 0 || rounded > position.quantity + 1e-12) {
+      throw new Error("Invalid sell quantity after Binance rounding");
+    }
 
-        const query = params.toString();
-        const signature = crypto
-          .createHmac("sha256", secret)
-          .update(query)
-          .digest("hex");
+    const minQty = Number(lot.minQty || 0);
+    if (rounded < minQty) throw new Error("Quantity below Binance minimum");
 
-        const response = await fetch(
-          `https://testnet.binance.vision/api/v3/myTrades?${query}&signature=${signature}`,
-          {
-            headers: {
-              "X-MBX-APIKEY": key
-            }
-          }
-        );
-
-        const trades = await response.json();
-
-        if (!response.ok) {
-          throw new Error(`${symbol}: ${trades.msg || "Binance error"}`);
-        }
-
-        let quantity = 0;
-        let cost = 0;
-        let realizedPnl = 0;
-        let fees = 0;
-
-        for (const trade of trades) {
-          const qty = Number(trade.qty);
-          const quote = Number(trade.quoteQty);
-          const commission = Number(trade.commission);
-
-          if (trade.commissionAsset === "USDT") {
-            fees += commission;
-          }
-
-          if (trade.isBuyer) {
-            quantity += qty;
-            cost += quote;
-
-            if (trade.commissionAsset === symbol.replace("USDT", "")) {
-              quantity -= commission;
-            }
-          } else {
-            if (quantity > 0) {
-              const averageCost = cost / quantity;
-              const soldQty = Math.min(qty, quantity);
-
-              realizedPnl += (quote * (soldQty / qty)) -
-                (averageCost * soldQty);
-
-              quantity -= soldQty;
-              cost -= averageCost * soldQty;
-            }
-          }
-        }
-
-        const priceResponse = await fetch(
-          `https://testnet.binance.vision/api/v3/ticker/price?symbol=${symbol}`
-        );
-        const priceData = await priceResponse.json();
-
-        if (!priceResponse.ok) {
-          throw new Error(`${symbol}: Could not get current price`);
-        }
-
-        const currentPrice = Number(priceData.price);
-        const unrealizedPnl =
-          quantity > 0 ? (quantity * currentPrice) - cost : 0;
-
-        return {
-          symbol,
-          quantity,
-          averageEntry: quantity > 0 ? cost / quantity : 0,
-          currentPrice,
-          investedValue: cost,
-          currentValue: quantity * currentPrice,
-          realizedPnl,
-          unrealizedPnl,
-          fees,
-          totalPnl: realizedPnl + unrealizedPnl - fees
-        };
-      })
+    const minFilter = filters.find(f =>
+      f.filterType === "NOTIONAL" || f.filterType === "MIN_NOTIONAL"
     );
+    const minNotional = Number(minFilter?.minNotional || 0);
+    if (rounded * price < minNotional) {
+      throw new Error(`Minimum order value is ${minNotional} USDT`);
+    }
 
+    params.quantity = rounded.toFixed(precision);
+  }
+
+  return binance("POST", "/api/v3/order", params, true);
+}
+
+app.post("/api/binance-testnet/buy", async (req, res) => {
+  try {
+    if (!auth(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    const symbol = req.body.symbol || "BTCUSDT";
+    if (!SYMBOLS.includes(symbol)) return res.status(400).json({ success: false, error: "Invalid symbol" });
+    if (Number(req.body.amount || 10) > MAX_BUY) {
+      return res.status(400).json({ success: false, error: "Maximum buy is 10 USDT" });
+    }
+    await binance("POST", "/api/v3/order/test", {
+      symbol, side: "BUY", type: "MARKET",
+      quoteOrderQty: Number(req.body.amount || 10).toFixed(2)
+    }, true);
+    res.json({ success: true, mode: "DRY RUN", message: "No order executed" });
+  } catch (e) {
+    res.status(400).json({ success: false, error: e.message });
+  }
+});
+
+app.post("/api/binance-testnet/execute-buy", async (req, res) => {
+  try {
+    if (!auth(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    if (req.body.confirm !== "BUY_BTC_TESTNET_0.00021000") {
+      return res.status(400).json({ success: false, error: "Confirmation required" });
+    }
+    const data = await placeMarketOrder("BTCUSDT", "BUY", 10, "manual");
+    res.json({ success: true, mode: "TESTNET", ...data });
+  } catch (e) {
+    res.status(400).json({ success: false, error: e.message });
+  }
+});
+
+app.post("/api/binance-testnet/manual-order", async (req, res) => {
+  try {
+    if (!auth(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+    const { symbol, side, amount, confirm } = req.body;
+    if (confirm !== "NAKSAB1_MANUAL_TESTNET") {
+      return res.status(400).json({ success: false, error: "Confirmation required" });
+    }
+    if (!SYMBOLS.includes(symbol) || !["BUY", "SELL"].includes(side)) {
+      return res.status(400).json({ success: false, error: "Invalid order" });
+    }
+    const data = await placeMarketOrder(symbol, side, Number(amount), "manual");
     res.json({
       success: true,
       mode: "TESTNET",
-      performance: results
+      symbol: data.symbol,
+      side: data.side,
+      orderId: data.orderId,
+      status: data.status,
+      executedQty: data.executedQty,
+      cummulativeQuoteQty: data.cummulativeQuoteQty,
+      fills: data.fills || []
     });
-
   } catch (e) {
-    res.status(500).json({
-      success: false,
-      error: e.message
-    });
+    res.status(400).json({ success: false, error: e.message });
   }
 });
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Naksab 1 running on port ${PORT}`);
+
+app.get("/api/monitor", async (req, res) => {
+  try {
+    const data = await performanceData();
+    const btc = data.find(x => x.symbol === "BTCUSDT");
+    res.json({
+      success: true,
+      mode: "TESTNET",
+      symbol: "BTCUSDT",
+      price: btc.currentPrice,
+      quantity: btc.quantity,
+      value: btc.currentValue,
+      pnl: btc.realizedPnl + btc.unrealizedPnl
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
+app.get("/api/auto/status", (req, res) => {
+  res.json({
+    success: true,
+    mode: "TESTNET",
+    enabled: autoEnabled,
+    maxBuyUSDT: MAX_BUY,
+    stopLossPercent: STOP_LOSS,
+    takeProfitPercent: TAKE_PROFIT,
+    cooldownMinutes: 30,
+    symbols: SYMBOLS
+  });
+});
+
+app.post("/api/auto/start", (req, res) => {
+  if (!auth(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+  autoEnabled = true;
+  res.json({ success: true, enabled: true, mode: "TESTNET" });
+});
+
+app.post("/api/auto/stop", (req, res) => {
+  if (!auth(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+  autoEnabled = false;
+  res.json({ success: true, enabled: false, mode: "TESTNET" });
+});
+
+async function autoCycle() {
+  if (!autoEnabled || autoBusy) return;
+  autoBusy = true;
+
+  try {
+    const signals = await getSignals();
+
+    for (const symbol of SYMBOLS) {
+      if (!autoEnabled) break;
+      if (inFlight.has(symbol)) continue;
+
+      const signal = signals.find(s => s.symbol === symbol);
+      if (!signal || !Number.isFinite(Number(signal.price))) continue;
+
+      const trades = await projectTrades(symbol);
+      const position = accountSymbolTrades(trades, symbol);
+      const price = Number(signal.price);
+      const entry = position.averageEntry;
+
+      let exitReason = "";
+      if (position.quantity > 0 && entry > 0) {
+        if (price <= entry * (1 - STOP_LOSS / 100)) exitReason = "STOP_LOSS";
+        else if (price >= entry * (1 + TAKE_PROFIT / 100)) exitReason = "TAKE_PROFIT";
+        else if (String(signal.signal).toUpperCase() === "SELL") exitReason = "SELL_SIGNAL";
+      }
+
+      if (exitReason && position.quantity > 0) {
+        inFlight.add(symbol);
+        try {
+          await placeMarketOrder(symbol, "SELL", position.quantity, "auto");
+        } finally {
+          inFlight.delete(symbol);
+        }
+        continue;
+      }
+
+      if (position.quantity > 0 || String(signal.signal).toUpperCase() !== "BUY") continue;
+
+      const lastTradeTime = trades.length ? Number(trades[trades.length - 1].time) : 0;
+      if (lastTradeTime && Date.now() - lastTradeTime < COOLDOWN) continue;
+
+      inFlight.add(symbol);
+      try {
+        await placeMarketOrder(symbol, "BUY", MAX_BUY, "auto");
+      } catch (e) {
+        console.error("Auto order failed:", symbol, e.message);
+      } finally {
+        inFlight.delete(symbol);
+      }
+    }
+  } catch (e) {
+    console.error("Auto cycle stopped for this cycle:", e.message);
+  } finally {
+    autoBusy = false;
+  }
+}
+
+setInterval(autoCycle, 15000);
+
+app.get("/api/demo-state", (req, res) => {
+  res.json({ success: true, ...demoState });
+});
+
+app.post("/api/demo-state", (req, res) => {
+  const d = req.body;
+  if (!d || typeof d.balance !== "number" ||
+      !d.positions || typeof d.positions !== "object" ||
+      !Array.isArray(d.history)) {
+    return res.status(400).json({ success: false });
+  }
+  demoState = { ...d, updatedAt: new Date().toISOString() };
+  res.json({ success: true });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Naksab 1 TESTNET server running on port ${PORT}`);
+});
