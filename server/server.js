@@ -285,120 +285,266 @@ app.post("/api/binance-testnet/execute-buy", async (req, res) => {
 });
 
   
+
 app.post("/api/binance-testnet/manual-order", async (req, res) => {
   try {
     const token = process.env.DEMO_ORDER_TOKEN;
+
     if (!token || req.headers.authorization !== `Bearer ${token}`) {
-      return res.status(401).json({success:false,error:"Unauthorized"});
+      return res.status(401).json({
+        success: false,
+        error: "Unauthorized"
+      });
     }
 
-    const {symbol, side, amount, confirm} = req.body;
+    const { symbol, side, amount, confirm } = req.body;
 
     if (confirm !== "NAKSAB1_MANUAL_TESTNET") {
-      return res.status(400).json({success:false,error:"Confirmation required"});
+      return res.status(400).json({
+        success: false,
+        error: "Confirmation required"
+      });
     }
 
-    if (!["BTCUSDT","ETHUSDT","DOGEUSDT"].includes(symbol) ||
-        !["BUY","SELL"].includes(side)) {
-      return res.status(400).json({success:false,error:"Invalid order"});
+    if (!["BTCUSDT", "ETHUSDT", "DOGEUSDT"].includes(symbol) ||
+        !["BUY", "SELL"].includes(side)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid order"
+      });
     }
 
     const value = Number(amount);
+
     if (!Number.isFinite(value) || value <= 0) {
-      return res.status(400).json({success:false,error:"Invalid amount"});
+      return res.status(400).json({
+        success: false,
+        error: "Invalid amount"
+      });
     }
 
     const key = process.env.BINANCE_API_KEY;
     const secret = process.env.BINANCE_API_SECRET;
+
     if (!key || !secret) {
-      return res.status(503).json({success:false,error:"Missing API keys"});
+      return res.status(503).json({
+        success: false,
+        error: "Missing API keys"
+      });
     }
+
+    const base = "https://testnet.binance.vision";
 
     const signedRequest = async (endpoint, values) => {
       const p = new URLSearchParams({
         ...values,
-        recvWindow:"5000",
-        timestamp:Date.now().toString()
+        recvWindow: "5000",
+        timestamp: Date.now().toString()
       });
-      const q = p.toString();
-      const sig = crypto.createHmac("sha256",secret)
-        .update(q).digest("hex");
 
-      return fetch("https://testnet.binance.vision"+endpoint+"?"+q+
-        "&signature="+sig, {
-          method:"POST",
-          headers:{"X-MBX-APIKEY":key}
-        });
+      const q = p.toString();
+
+      const sig = crypto.createHmac("sha256", secret)
+        .update(q)
+        .digest("hex");
+
+      return fetch(`${base}${endpoint}?${q}&signature=${sig}`, {
+        method: "POST",
+        headers: {
+          "X-MBX-APIKEY": key
+        }
+      });
     };
 
-    let params = {symbol, side, type:"MARKET"};
+    const infoResponse = await fetch(
+      `${base}/api/v3/exchangeInfo?symbol=${symbol}`
+    );
+
+    const info = await infoResponse.json();
+
+    if (!infoResponse.ok) {
+      return res.status(infoResponse.status).json(info);
+    }
+
+    const market = info.symbols?.[0];
+
+    if (!market || market.status !== "TRADING") {
+      return res.status(400).json({
+        success: false,
+        error: "Symbol unavailable"
+      });
+    }
+
+    const filters = market.filters || [];
+
+    const lot =
+      filters.find(f =>
+        f.filterType === "MARKET_LOT_SIZE" &&
+        Number(f.stepSize) > 0
+      ) ||
+      filters.find(f => f.filterType === "LOT_SIZE");
+
+    if (!lot) {
+      return res.status(400).json({
+        success: false,
+        error: "Quantity rules unavailable"
+      });
+    }
+
+    const tickerResponse = await fetch(
+      `${base}/api/v3/ticker/price?symbol=${symbol}`
+    );
+
+    const ticker = await tickerResponse.json();
+
+    if (!tickerResponse.ok) {
+      return res.status(tickerResponse.status).json(ticker);
+    }
+
+    const price = Number(ticker.price);
+    const params = {
+      symbol,
+      side,
+      type: "MARKET"
+    };
 
     if (side === "BUY") {
       if (value > 10) {
-        return res.status(400).json({success:false,error:"Maximum buy is 10 USDT"});
-      }
-      params.quoteOrderQty = value.toFixed(2);
-    } else {
-      const asset = symbol.replace("USDT","");
-      const accountParams = new URLSearchParams({
-        timestamp:Date.now().toString(),
-        recvWindow:"5000"
-      });
-      const aq = accountParams.toString();
-      const asig = crypto.createHmac("sha256",secret)
-        .update(aq).digest("hex");
-
-      const ar = await fetch(
-        "https://testnet.binance.vision/api/v3/account?"+aq+"&signature="+asig,
-        {headers:{"X-MBX-APIKEY":key}}
-      );
-      const account = await ar.json();
-      if (!ar.ok) return res.status(ar.status).json(account);
-
-      const holding = account.balances.find(x => x.asset === asset);
-      const free = Number(holding?.free || 0);
-
-      const ticker = await fetch(
-        "https://testnet.binance.vision/api/v3/ticker/price?symbol="+symbol
-      );
-      const priceData = await ticker.json();
-      if (!ticker.ok) return res.status(ticker.status).json(priceData);
-
-      if (value > free || value * Number(priceData.price) > 10) {
         return res.status(400).json({
-          success:false,
-          error:"Insufficient balance or sell limit exceeded"
+          success: false,
+          error: "Maximum buy is 10 USDT"
         });
       }
 
-      params.quantity = String(value);
+      const quoteAmount = Number(value.toFixed(2));
+
+      if (quoteAmount <= 0) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid USDT amount"
+        });
+      }
+
+      params.quoteOrderQty = quoteAmount.toFixed(2);
+
+    } else {
+      const asset = symbol.replace("USDT", "");
+
+      const accountParams = new URLSearchParams({
+        timestamp: Date.now().toString(),
+        recvWindow: "5000"
+      });
+
+      const aq = accountParams.toString();
+
+      const asig = crypto.createHmac("sha256", secret)
+        .update(aq)
+        .digest("hex");
+
+      const accountResponse = await fetch(
+        `${base}/api/v3/account?${aq}&signature=${asig}`,
+        {
+          headers: {
+            "X-MBX-APIKEY": key
+          }
+        }
+      );
+
+      const account = await accountResponse.json();
+
+      if (!accountResponse.ok) {
+        return res.status(accountResponse.status).json(account);
+      }
+
+      const holding = account.balances.find(
+        x => x.asset === asset
+      );
+
+      const free = Number(holding?.free || 0);
+
+      if (value > free) {
+        return res.status(400).json({
+          success: false,
+          error: "Insufficient balance"
+        });
+      }
+
+      const step = Number(lot.stepSize);
+      const precision = (lot.stepSize.split(".")[1] || "")
+        .replace(/0+$/, "").length;
+
+      const quantity =
+        Math.floor((value + step * 0.0000001) / step) * step;
+
+      const minQty = Number(lot.minQty);
+      const notional = quantity * price;
+
+      if (quantity < minQty || quantity <= 0) {
+        return res.status(400).json({
+          success: false,
+          error: "Quantity below Binance minimum"
+        });
+      }
+
+      if (notional > 10) {
+        return res.status(400).json({
+          success: false,
+          error: "Maximum sell value is 10 USDT"
+        });
+      }
+
+      const minNotionalFilter = filters.find(
+        f => f.filterType === "NOTIONAL" ||
+             f.filterType === "MIN_NOTIONAL"
+      );
+
+      const minNotional = Number(
+        minNotionalFilter?.minNotional || 0
+      );
+
+      if (notional < minNotional) {
+        return res.status(400).json({
+          success: false,
+          error: `Minimum order value is ${minNotional} USDT`
+        });
+      }
+
+      params.quantity = quantity.toFixed(precision);
     }
 
-    const response = await signedRequest("/api/v3/order",params);
+    const response = await signedRequest(
+      "/api/v3/order",
+      params
+    );
+
     const data = await response.json();
 
     if (!response.ok) {
       return res.status(response.status).json({
-        success:false, binanceError:data
+        success: false,
+        binanceError: data
       });
     }
 
     res.json({
-      success:true,
-      mode:"TESTNET",
-      symbol:data.symbol,
-      side:data.side,
-      orderId:data.orderId,
-      status:data.status,
-      executedQty:data.executedQty,
-      cummulativeQuoteQty:data.cummulativeQuoteQty
+      success: true,
+      mode: "TESTNET",
+      symbol: data.symbol,
+      side: data.side,
+      orderId: data.orderId,
+      status: data.status,
+      executedQty: data.executedQty,
+      cummulativeQuoteQty: data.cummulativeQuoteQty
     });
 
-  } catch(e) {
-    res.status(500).json({success:false,error:e.message});
+  } catch (e) {
+    res.status(500).json({
+      success: false,
+      error: e.message
+    });
   }
 });
-    
+
 
   
 
