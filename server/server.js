@@ -774,6 +774,126 @@ app.get("/api/binance-testnet/my-trades", async (req, res) => {
     });
   }
 });
+app.get("/api/binance-testnet/performance", async (req, res) => {
+  try {
+    const key = process.env.BINANCE_API_KEY;
+    const secret = process.env.BINANCE_API_SECRET;
+
+    if (!key || !secret) {
+      return res.status(503).json({
+        success: false,
+        error: "Missing API keys"
+      });
+    }
+
+    const symbols = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
+
+    const results = await Promise.all(
+      symbols.map(async symbol => {
+        const params = new URLSearchParams({
+          symbol,
+          limit: "1000",
+          timestamp: Date.now().toString(),
+          recvWindow: "5000"
+        });
+
+        const query = params.toString();
+        const signature = crypto
+          .createHmac("sha256", secret)
+          .update(query)
+          .digest("hex");
+
+        const response = await fetch(
+          `https://testnet.binance.vision/api/v3/myTrades?${query}&signature=${signature}`,
+          {
+            headers: {
+              "X-MBX-APIKEY": key
+            }
+          }
+        );
+
+        const trades = await response.json();
+
+        if (!response.ok) {
+          throw new Error(`${symbol}: ${trades.msg || "Binance error"}`);
+        }
+
+        let quantity = 0;
+        let cost = 0;
+        let realizedPnl = 0;
+        let fees = 0;
+
+        for (const trade of trades) {
+          const qty = Number(trade.qty);
+          const quote = Number(trade.quoteQty);
+          const commission = Number(trade.commission);
+
+          if (trade.commissionAsset === "USDT") {
+            fees += commission;
+          }
+
+          if (trade.isBuyer) {
+            quantity += qty;
+            cost += quote;
+
+            if (trade.commissionAsset === symbol.replace("USDT", "")) {
+              quantity -= commission;
+            }
+          } else {
+            if (quantity > 0) {
+              const averageCost = cost / quantity;
+              const soldQty = Math.min(qty, quantity);
+
+              realizedPnl += (quote * (soldQty / qty)) -
+                (averageCost * soldQty);
+
+              quantity -= soldQty;
+              cost -= averageCost * soldQty;
+            }
+          }
+        }
+
+        const priceResponse = await fetch(
+          `https://testnet.binance.vision/api/v3/ticker/price?symbol=${symbol}`
+        );
+        const priceData = await priceResponse.json();
+
+        if (!priceResponse.ok) {
+          throw new Error(`${symbol}: Could not get current price`);
+        }
+
+        const currentPrice = Number(priceData.price);
+        const unrealizedPnl =
+          quantity > 0 ? (quantity * currentPrice) - cost : 0;
+
+        return {
+          symbol,
+          quantity,
+          averageEntry: quantity > 0 ? cost / quantity : 0,
+          currentPrice,
+          investedValue: cost,
+          currentValue: quantity * currentPrice,
+          realizedPnl,
+          unrealizedPnl,
+          fees,
+          totalPnl: realizedPnl + unrealizedPnl - fees
+        };
+      })
+    );
+
+    res.json({
+      success: true,
+      mode: "TESTNET",
+      performance: results
+    });
+
+  } catch (e) {
+    res.status(500).json({
+      success: false,
+      error: e.message
+    });
+  }
+});
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Naksab 1 running on port ${PORT}`);
 });
