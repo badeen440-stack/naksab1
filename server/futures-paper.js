@@ -1,12 +1,16 @@
 "use strict";
 const crypto = require("node:crypto");
 const path = require("node:path");
+const fs = require("node:fs");
 const BASE = "https://demo-fapi.binance.com";
 const SYMBOLS = ["BTCUSDT","ETHUSDT","DOGEUSDT"];
 const SETTINGS = Object.freeze({initialBalance:10000,notional:10,maxPositions:3,stopPercent:0.4,targetPercent:0.8,feeRate:0.0005,lossLimit:1,cooldownMs:120000,maxHoldMs:900000,cycleMs:5000});
 const FILTER = Object.freeze({maxAtrPct:0.25,maxFiveRangePct:0.65,minEfficiency:0.35,maxSpreadPct:0.08,maxDriftPct:0.25,maxQuoteJumpPct:0.30,shockPauseMs:60000});
 const FAST_DEMO = false;
-const AUTO_MAX = 1; // one new demo position at a time; manage older positions safely
+const AUTO_MAX = 3;
+const MAX_NOTIONAL = 10;
+const MAX_TOTAL_NOTIONAL = 30;
+const STATE_DIR = process.env.RAILWAY_VOLUME_MOUNT_PATH || "";
 const BOOT_DELAY = 60000;
 const positive = n => Number.isFinite(n) && n > 0;
 function ema(a,n) { const k=2/(n+1); return a.reduce((p,x,i)=>i===0?x:p+(x-p)*k,0); }
@@ -73,6 +77,7 @@ function analyze(rows,now) {
   const rank=qualityDirection(prices,closed,v);
   return {signal:rank.direction,rawSignal:signal,qualityReason:rank.reason,score:rank.score,estimatedMovePct:rank.estimatedMovePct,ema20:e20,ema50:e50,rsi:rs,candleTime,volatility:v};
 }
+function timedProfit(p,price,now){return now-p.openedAt>=SETTINGS.maxHoldMs && pnl(p,price)>0;}
 function pnl(p,price) { return (p.side==="LONG"?1:-1)*(price-p.entry)*p.quantity-SETTINGS.feeRate*(p.entry+price)*p.quantity; }
 function createPaper(){
   let balance=SETTINGS.initialBalance, enabled=false, day=new Date().toISOString().slice(0,10), daily=0;
@@ -100,10 +105,10 @@ function createPaper(){
     if(!positive(bid)||!positive(ask)||ask<bid||now-quote.at>12000)return;
     const p=positions.get(symbol);
     if(p){const x=p.side==="LONG"?bid:ask;const stop=p.side==="LONG"?x<=p.stop:x>=p.stop;const target=p.side==="LONG"?x>=p.target:x<=p.target;
-      if(stop||target||now-p.openedAt>=SETTINGS.maxHoldMs) close(symbol,x,stop?"STOP_LOSS":target?"TAKE_PROFIT":"TIME_LIMIT",now);
+      if(stop||target||timedProfit(p,x,now)) close(symbol,x,stop?"STOP_LOSS":target?"TAKE_PROFIT":"PROFIT_AFTER_15M",now);
       return;
     }
-    if(!sig||now-sig.candleTime>180000||(ask-bid)/bid>0.0015)return;
+    if(!sig||entryBlock(sig,quote,now))return;
     if(sig.signal==="LONG"||sig.signal==="SHORT")open(symbol,sig.signal,sig.signal==="LONG"?ask:bid,sig.candleTime,now);
   }
   return {positions,history,step,close,setEnabled(v){rollover(Date.now());enabled=Boolean(v)&&daily>-SETTINGS.lossLimit;return enabled;},
@@ -132,28 +137,30 @@ function selfTest(){
   assert.equal(entryBlock(sg,{bid:ref+1,ask:ref+1.01,at:now},now),"PRICE_DRIFT");
   assert.equal(entryBlock(sg,quote,now,now+1000),"PRICE_SHOCK");
   assert.equal(entryBlock(sg,{...quote,at:now-13000},now),"STALE_DATA");
-  assert.equal(p.step("BTCUSDT",{bid:100,ask:100,at:now},{signal:"LONG",candleTime:now},now),undefined);
+  assert.equal(p.step("BTCUSDT",{bid:100,ask:100,at:now},{signal:"LONG",candleTime:now,volatility:{reference:100}},now),undefined);
   assert.equal(p.positions.size,0);
   p.setEnabled(true);
-  p.step("BTCUSDT",{bid:100,ask:100,at:now},{signal:"LONG",candleTime:now},now);
-  p.step("ETHUSDT",{bid:100,ask:100,at:now},{signal:"SHORT",candleTime:now},now);
+  p.step("BTCUSDT",{bid:100,ask:100,at:now},{signal:"LONG",candleTime:now,volatility:{reference:100}},now);
+  p.step("ETHUSDT",{bid:100,ask:100,at:now},{signal:"SHORT",candleTime:now,volatility:{reference:100}},now);
   assert.equal(p.positions.size,2);
   p.step("BTCUSDT",{bid:99,ask:99,at:now+1},null,now+1);
   p.step("ETHUSDT",{bid:99,ask:99,at:now+1},null,now+1);
   assert.equal(p.positions.size,0);
   assert.equal(p.history[0].reason,"TAKE_PROFIT");assert(p.history[0].profit>0);
   assert.equal(p.history[1].reason,"STOP_LOSS");assert(p.history[1].profit<0);
-  p.step("BTCUSDT",{bid:100,ask:100,at:now+2},{signal:"LONG",candleTime:now+2},now+2);
+  p.step("BTCUSDT",{bid:100,ask:100,at:now+2},{signal:"LONG",candleTime:now+2,volatility:{reference:100}},now+2);
   assert.equal(p.positions.size,0);
   p.setEnabled(false);assert.equal(p.snapshot(q).enabled,false);
-  return {passed:true,cases:23};
+  const held={side:"LONG",entry:100,quantity:1,openedAt:now-SETTINGS.maxHoldMs};
+  assert.equal(timedProfit(held,99.9,now),false);assert.equal(timedProfit(held,100.05,now),false);assert.equal(timedProfit(held,100.3,now),true);
+  return {passed:true,cases:26};
 }
 const testResult=selfTest();
 function mount(app,auth){
   const paper=createPaper(),quotes=new Map(),signals=new Map(),shockUntil=new Map();
   let busy=false,lastCycle=null,lastError=null,marketFailures=0,marketRetryAt=0,testBusy=false,lastTest=0,signalFetched=0;
   async function request(endpoint,params={},signed=false,method="GET"){
-    const allowedGet=["/fapi/v1/time","/fapi/v1/klines","/fapi/v1/ticker/bookTicker","/fapi/v1/exchangeInfo","/fapi/v3/account","/fapi/v1/positionSide/dual","/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders","/fapi/v1/order","/fapi/v1/userTrades"];
+    const allowedGet=["/fapi/v1/time","/fapi/v1/klines","/fapi/v1/ticker/bookTicker","/fapi/v1/exchangeInfo","/fapi/v3/account","/fapi/v1/positionSide/dual","/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders","/fapi/v1/order","/fapi/v1/userTrades","/fapi/v1/allOrders"];
     if((method==="GET"&&!allowedGet.includes(endpoint))||(method==="POST"&&!["/fapi/v1/order/test","/fapi/v1/order","/fapi/v1/algoOrder"].includes(endpoint))||(method==="DELETE"&&endpoint!=="/fapi/v1/algoOrder")||!["GET","POST","DELETE"].includes(method))throw Error("Endpoint disabled");
     const query=new URLSearchParams(Object.entries(params).map(([k,v])=>[k,String(v)])),headers={Accept:"application/json"};
     if(signed){const key=(process.env.BINANCE_API_KEY||"").trim(),secret=(process.env.BINANCE_API_SECRET||"").trim();if(!key||!secret)throw Error("Missing credentials");
@@ -170,6 +177,25 @@ function mount(app,auth){
   // Auto starts only after demo-account reconciliation. No browser session is needed.
   const exchange = {enabled:false,busy:false,lastError:null,lastOrder:null,lastCycle:null,owned:new Map(),lastCandle:new Map(),lastClose:new Map(),daily:0,day:new Date().toISOString().slice(0,10),retryAt:0,failures:0,stopReason:null,lastHeartbeat:0,bootPending:process.env.BINANCE_MODE==="FUTURES_DEMO",bootAt:Date.now()+BOOT_DELAY,bootReconciled:false};
   const prefix="nk1d_";
+  let desired=false, storageHealthy=false;
+  const statePath=STATE_DIR?path.join(STATE_DIR,"naksab-demo-intent.json"):null;
+  function persistIntent(value){
+    desired=Boolean(value);
+    if(!statePath){storageHealthy=false;throw Error("Persistent state storage unavailable; new entries paused");}
+    try{
+      fs.writeFileSync(statePath+".tmp",JSON.stringify({enabled:desired}),{mode:0o600});
+      fs.renameSync(statePath+".tmp",statePath);storageHealthy=true;
+    }catch(e){storageHealthy=false;desired=false;throw Error("Persistent state write failed; new entries paused");}
+  }
+  if(statePath){
+    try{
+      if(fs.existsSync(statePath)){const d=JSON.parse(fs.readFileSync(statePath,"utf8"));if(typeof d.enabled!=="boolean")throw Error("Invalid intent");persistIntent(d.enabled);}
+      else persistIntent(true);
+    }catch(e){desired=false;storageHealthy=false;console.error("[demo] State storage unavailable");}
+  }
+  function safetyDisable(){exchange.enabled=false;try{persistIntent(false);}catch(e){console.error("[demo] State storage unavailable");}}
+  const skipped=new Map();
+  let historyCache=null,historyAt=0,historyPending=null;
   const id=()=>prefix+crypto.randomBytes(10).toString("hex");
   const precision=x=>(String(x).split(".")[1]||"").replace(/0+$/,"").length;
   function sizeFor(m,price){
@@ -177,9 +203,9 @@ function mount(app,auth){
     const step=Number(lot?.stepSize),minQty=Number(lot?.minQty),maxQty=Number(lot?.maxQty);
     const min=Number(m.filters.find(f=>f.filterType==="MIN_NOTIONAL")?.notional||0);
     if(!positive(price)||!positive(step)||!positive(minQty)||!positive(maxQty)||!Number.isFinite(min))throw Error("Invalid market size rules");
-    const qty=Math.ceil(Math.max(minQty,Math.max(SETTINGS.notional,min*1.03)/price)/step-1e-10)*step;
+    const qty=Math.floor((MAX_NOTIONAL*0.995/price)/step+1e-10)*step;
     const value=qty*price;
-    if(!positive(qty)||qty>maxQty||value>200)throw Error("Minimum exchange size exceeds 200 USDT demo cap");
+    if(!positive(qty)||qty<minQty||qty>maxQty||value<min||value>MAX_NOTIONAL){const e=Error("Exchange minimum exceeds demo cap");e.sizeBlocked=true;throw e;}
     return {quantity:qty.toFixed(precision(lot.stepSize)),value};
   }
   function triggerFor(m,entry,side,percent,isStop){
@@ -232,7 +258,7 @@ function mount(app,auth){
     if(relevant.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))||!Number.isFinite(Number(t.realizedPnl))))throw Error("Unsupported commission asset or missing fill data");
     const net=relevant.reduce((v,t)=>v+Number(t.realizedPnl)-Number(t.commission),0);
     await syncDaily();
-    exchange.lastClosed={symbol,side:p.side,netPnl:net,closedAt:Date.now()};
+    exchange.lastClosed={symbol,side:p.side,netPnl:net,closedAt:Date.now()};historyAt=0;
     if(exchange.daily<=-SETTINGS.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";}
   }
   async function syncDaily(){
@@ -242,6 +268,57 @@ function mount(app,auth){
     const rows=all.flat();
     if(rows.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))||!Number.isFinite(Number(t.realizedPnl))))throw Error("Daily fee data unavailable");
     exchange.daily=rows.reduce((sum,t)=>sum+Number(t.realizedPnl)-Number(t.commission),0);
+  }
+  async function closedHistory(){
+    if(historyCache&&Date.now()-historyAt<60000)return historyCache;
+    if(historyPending)return historyPending;
+    historyPending=(async()=>{
+      const end=Date.now(),start=end-7*86400000+60000;
+      const lists=await Promise.all(SYMBOLS.map(async symbol=>{
+        const [trades,orders]=await Promise.all([request("/fapi/v1/userTrades",{symbol,startTime:start,endTime:end,limit:1000},true),request("/fapi/v1/allOrders",{symbol,startTime:start,endTime:end,limit:1000},true)]);
+        if(!Array.isArray(trades)||!Array.isArray(orders))throw Error("Exchange history unavailable");
+        const ids=new Set(orders.filter(o=>String(o.clientOrderId||"").startsWith(prefix)).map(o=>String(o.orderId)));
+        let incomplete=trades.length>=1000||orders.length>=1000, rows=[], groups=new Map();
+        for(const t of [...trades].sort((a,b)=>Number(a.time)-Number(b.time)||Number(a.id)-Number(b.id))){
+          const side=t.side, key=t.positionSide||"BOTH",qty=Number(t.qty),fee=Number(t.commission),real=Number(t.realizedPnl),at=Number(t.time);
+          if(!positive(qty)||!Number.isFinite(fee)||!Number.isFinite(real)||!positive(at)||t.commissionAsset!=="USDT"||!["BUY","SELL"].includes(side)){incomplete=true;groups.delete(key);continue;}
+          const signed=side==="BUY"?qty:-qty;
+          let g=groups.get(key);
+          if(!g){
+            if(!ids.has(String(t.orderId))||real!==0){if(real!==0)incomplete=true;continue;}
+            g={symbol,side:side==="BUY"?"LONG":"SHORT",quantity:0,netPnl:0,fees:0,openedAt:at,entryOrderId:String(t.orderId),mixed:false};
+            groups.set(key,g);
+          }
+          if(g.quantity&&Math.sign(g.quantity)===Math.sign(signed)&&!ids.has(String(t.orderId)))g.mixed=true;
+          if(g.quantity&&Math.sign(g.quantity)!==Math.sign(signed)&&Math.abs(signed)>Math.abs(g.quantity)+1e-8){groups.delete(key);incomplete=true;continue;}
+          g.quantity+=signed;g.netPnl+=real-fee;g.fees+=fee;
+          if(Math.abs(g.quantity)<1e-8){
+            if(g.mixed)incomplete=true;
+            else rows.push({...g,closedAt:at});
+            groups.delete(key);
+          }
+        }
+        return {rows,incomplete};
+      }));
+      const history=lists.flatMap(x=>x.rows).sort((a,b)=>b.closedAt-a.closedAt);
+      historyCache={history,historyComplete:!lists.some(x=>x.incomplete),historyStart:start,historyEnd:end,winRate:history.length?100*history.filter(x=>x.netPnl>0).length/history.length:null,closedNet:history.reduce((a,x)=>a+x.netPnl,0)};
+      historyAt=Date.now();return historyCache;
+    })();
+    try{return await historyPending;}finally{historyPending=null;}
+  }
+  async function profitableAfterTime(symbol,p,now){
+    if(now-p.openedAt<SETTINGS.maxHoldMs)return false;
+    const q=quotes.get(symbol);
+    if(!q||now-q.at>12000)return false;
+    const price=p.side==="LONG"?q.bid:q.ask;
+    if(!positive(price))return false;
+    const fills=await request("/fapi/v1/userTrades",{symbol,startTime:Math.max(0,p.exchangeTime-10000),limit:1000},true);
+    const entry=Array.isArray(fills)?fills.filter(t=>String(t.orderId)===String(p.orderId)):[];
+    if(!entry.length||entry.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))))return false;
+    const fee=entry.reduce((n,t)=>n+Math.max(0,Number(t.commission)),0);
+    const rate=Math.max(SETTINGS.feeRate,fee/(p.entry*p.quantity));
+    const gross=(p.side==="LONG"?1:-1)*(price-p.entry)*p.quantity;
+    return gross-fee-price*p.quantity*(rate+0.0003)>0;
   }
   async function recoverPositions(){
     if(process.env.BINANCE_MODE!=="FUTURES_DEMO")throw Error("Demo mode required");
@@ -291,10 +368,13 @@ function mount(app,auth){
     if(!SYMBOLS.includes(symbol)||!["LONG","SHORT"].includes(side))throw Error("Invalid symbol or side");
     if(process.env.BINANCE_MODE!=="FUTURES_DEMO")throw Error("Demo mode required");
     if(exchange.bootPending)throw Error("Startup reconciliation pending");
+    if(!storageHealthy)throw Error("Persistent state unavailable");
+    await syncDaily();
     if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");
     if(exchange.owned.has(symbol))throw Error("Managed position awaiting reconciliation");
     const [all,info,book,mode,account]=await Promise.all([positions(),request("/fapi/v1/exchangeInfo"),request("/fapi/v1/ticker/bookTicker",{symbol}),request("/fapi/v1/positionSide/dual",{},true),request("/fapi/v3/account",{},true)]);
     if(account.canTrade===false)throw Error("Binance account cannot trade");
+    if(all.some(p=>!exchange.owned.has(p.symbol)))throw Error("External position; no new entries");
     if(all.some(p=>p.symbol===symbol)||all.length>=SETTINGS.maxPositions)throw Error("Existing position or maximum positions reached");
     const orders=await request("/fapi/v1/openOrders",{symbol},true);
     if(!Array.isArray(orders)||orders.length)throw Error("Existing open orders; no new position");
@@ -307,6 +387,8 @@ function mount(app,auth){
     const bid=Number(book.bidPrice),ask=Number(book.askPrice);
     if(!positive(bid)||!positive(ask)||ask<bid||(ask-bid)/bid>0.0015)throw Error("Spread too wide or invalid");
     const {quantity,value}=sizeFor(m,price);
+    const exposure=all.reduce((sum,p)=>sum+Math.abs(Number(p.positionAmt))*Number(p.markPrice||p.entryPrice),0);
+    if(!Number.isFinite(exposure)||exposure+value>MAX_TOTAL_NOTIONAL){const e=Error("Total demo exposure cap");e.sizeBlocked=true;throw e;}
     const available=Number(account.availableBalance??account.assets?.find(x=>x.asset==="USDT")?.availableBalance);
     if(!Number.isFinite(available)||available<value)throw Error("Insufficient available demo balance");
     const positionSide=mode.dualSidePosition===true||mode.dualSidePosition==="true"?side:"BOTH";
@@ -319,6 +401,7 @@ function mount(app,auth){
         const fresh=await request("/fapi/v1/ticker/bookTicker",{symbol});
         const current={bid:Number(fresh.bidPrice),ask:Number(fresh.askPrice),at:Date.now()},sig=signals.get(symbol);
         if(!exchange.enabled||!sig||sig.signal!==side||entryBlock(sig,current,Date.now(),shockUntil.get(symbol)||0))return null;
+        if(Number(quantity)*Math.max(current.bid,current.ask)>MAX_NOTIONAL)return null;
       }
       attempted=true;
       const order=await submitMarket(params);
@@ -342,7 +425,7 @@ function mount(app,auth){
       return exchange.lastOrder;
     }catch(e){
       if(attempted){
-        exchange.enabled=false;exchange.stopReason="ORDER_SAFETY";e.readRetry=false;
+        safetyDisable();exchange.stopReason="ORDER_SAFETY";e.readRetry=false;
         try{await closeExchange(symbol,side);}
         catch(c){throw Error(e.message+"; emergency close unconfirmed: "+c.message+"; inspect Binance now");}
       }
@@ -359,7 +442,7 @@ function mount(app,auth){
         exchange.failures++;exchange.retryAt=Date.now()+Math.min(120000,5000*2**Math.min(exchange.failures,4));
         console.warn("[demo] Read retry scheduled",String(e.code??"network"));
       }else{
-        if(background||exchange.stopReason==="ORDER_SAFETY"){exchange.enabled=false;exchange.stopReason=exchange.stopReason||"SAFETY_ERROR";}
+        if(background||exchange.stopReason==="ORDER_SAFETY"){safetyDisable();exchange.stopReason=exchange.stopReason||"SAFETY_ERROR";}
         console.warn("[demo] Request blocked",String(e.code??"validation"),String(e.message).slice(0,180));
       }
       throw e;
@@ -372,12 +455,12 @@ function mount(app,auth){
       const now=Date.now(),day=new Date(now).toISOString().slice(0,10);
       if(exchange.bootPending){
         if(now<exchange.bootAt||!lastCycle||now-lastCycle>30000||lastError)return;
-        try{await recoverPositions();exchange.bootPending=false;exchange.enabled=exchange.daily>-SETTINGS.lossLimit;exchange.stopReason=exchange.enabled?null:"LOSS_LIMIT";}
+        try{await recoverPositions();exchange.bootPending=false;exchange.enabled=desired&&storageHealthy&&exchange.daily>-SETTINGS.lossLimit;exchange.stopReason=exchange.enabled?null:!storageHealthy?"STATE_STORAGE":!desired?"MANUAL_STOP":"LOSS_LIMIT";}
         catch(e){if(!e.readRetry)exchange.bootPending=false;throw e;}
       }
       if(day!==exchange.day){
         await syncDaily();exchange.day=day;
-        if(exchange.stopReason==="LOSS_LIMIT"&&exchange.bootReconciled&&exchange.daily>-SETTINGS.lossLimit){exchange.enabled=true;exchange.stopReason=null;}
+        if(exchange.stopReason==="LOSS_LIMIT"&&desired&&storageHealthy&&exchange.bootReconciled&&exchange.daily>-SETTINGS.lossLimit){exchange.enabled=true;exchange.stopReason=null;}
       }
       if(!exchange.enabled&&!exchange.owned.size){exchange.lastCycle=now;return;}
       const actual=await positions();
@@ -390,7 +473,9 @@ function mount(app,auth){
         if(Math.abs(Math.abs(Number(x.positionAmt))-p.quantity)>Math.max(1e-9,p.quantity*1e-6)){
           exchange.enabled=false;throw Error("External change to managed position; inspect Binance");
         }
-        if(now-p.openedAt>=SETTINGS.maxHoldMs)await closeExchange(symbol,p.side);
+        const active=await algos(symbol);
+        if(!p.ids.every(id=>active.some(o=>o.clientAlgoId===id))){safetyDisable();exchange.stopReason="ORDER_SAFETY";await closeExchange(symbol,p.side);continue;}
+        if(await profitableAfterTime(symbol,p,now))await closeExchange(symbol,p.side);
       }
       if(exchange.daily<=-SETTINGS.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";}
       if(exchange.enabled&&lastCycle&&now-lastCycle<30000&&!lastError){
@@ -402,9 +487,9 @@ function mount(app,auth){
              exchange.owned.has(symbol)||actual.some(p=>p.symbol===symbol)||(!FAST_DEMO&&exchange.lastCandle.get(symbol)===sig.candleTime)||
              now-(exchange.lastClose.get(symbol)??-Infinity)<SETTINGS.cooldownMs)continue;
           if(entryBlock(sig,q,Date.now(),shockUntil.get(symbol)||0))continue;
-          exchange.lastCandle.set(symbol,sig.candleTime);
-          const opened=await openExchange(symbol,sig.signal,true);
-          if(opened)break;
+          if(skipped.get(symbol)?.candleTime===sig.candleTime)continue;
+          let opened;try{opened=await openExchange(symbol,sig.signal,true);}catch(e){if(e.sizeBlocked){skipped.set(symbol,{candleTime:sig.candleTime,reason:"SIZE_CAP"});continue;}throw e;}
+          if(opened){exchange.lastCandle.set(symbol,sig.candleTime);skipped.delete(symbol);break;}
         }
       }
       exchange.lastCycle=Date.now();
@@ -438,8 +523,8 @@ function mount(app,auth){
   app.get("/api/futures-demo/status",(req,res)=>{
     const now=Date.now();
     res.json({success:true,network:"Binance USD-M Futures Demo",mode:"PAPER_SIMULATION",orderExecution:false,
-      sessionOnly:true,settings:SETTINGS,fastDemo:FAST_DEMO,auto:{enabled:exchange.enabled,starting:exchange.bootPending,lastCycle:exchange.lastCycle,retrying:Date.now()<exchange.retryAt,stopReason:exchange.stopReason},volatilityFilter:FILTER,selfTest:testResult,lastCycle,lastError,marketHealthy:lastCycle!==null&&now-lastCycle<30000&&!lastError,
-      signals:SYMBOLS.map(symbol=>{const q=quotes.get(symbol),s=signals.get(symbol);const blocked=entryBlock(s,q,now,shockUntil.get(symbol)||0);return {symbol,...(s||{signal:"HOLD"}),signal:blocked?"HOLD":s.signal,entryBlocked:blocked||s?.qualityReason||null,bid:q&&now-q.at<=12000?q.bid:null,ask:q&&now-q.at<=12000?q.ask:null};}),...paper.snapshot(quotes,now)});
+      sessionOnly:true,settings:{...SETTINGS,maxNotional:MAX_NOTIONAL,maxTotalNotional:MAX_TOTAL_NOTIONAL,maxAutoPositions:AUTO_MAX},storageHealthy,fastDemo:FAST_DEMO,auto:{enabled:exchange.enabled,starting:exchange.bootPending,lastCycle:exchange.lastCycle,retrying:Date.now()<exchange.retryAt,stopReason:exchange.stopReason},volatilityFilter:FILTER,selfTest:testResult,lastCycle,lastError,marketHealthy:lastCycle!==null&&now-lastCycle<30000&&!lastError,
+      signals:SYMBOLS.map(symbol=>{const q=quotes.get(symbol),s=signals.get(symbol);const blocked=entryBlock(s,q,now,shockUntil.get(symbol)||0);return {symbol,...(s||{signal:"HOLD"}),signal:blocked?"HOLD":s.signal,entryBlocked:blocked||s?.qualityReason||(skipped.get(symbol)?.candleTime===s?.candleTime?skipped.get(symbol)?.reason:null)||null,bid:q&&now-q.at<=12000?q.bid:null,ask:q&&now-q.at<=12000?q.ask:null};}),...paper.snapshot(quotes,now)});
   });
   function guard(req,res,next){if(!auth(req))return res.status(401).json({success:false,error:"Unauthorized"});next();}
   app.post("/api/futures-demo/paper/start",guard,(req,res)=>{
@@ -461,13 +546,14 @@ function mount(app,auth){
     }catch(e){res.status(502).json({success:false,code:e.code??null,error:e.message});}
   });
 
-  function exchangeState(){return {network:"Binance USD-M Futures Demo",mode:"EXCHANGE_DEMO",orderExecution:true,enabled:exchange.enabled,busy:exchange.busy,lastOrder:exchange.lastOrder,lastClosed:exchange.lastClosed??null,sessionNetPnl:exchange.daily,lastError:exchange.lastError,lastCycle:exchange.lastCycle,managed:[...exchange.owned.keys()],maxNotional:200,fastDemo:FAST_DEMO,retrying:Date.now()<exchange.retryAt,stopReason:exchange.stopReason};}
+  function exchangeState(){return {network:"Binance USD-M Futures Demo",mode:"EXCHANGE_DEMO",orderExecution:true,enabled:exchange.enabled,busy:exchange.busy,lastOrder:exchange.lastOrder,lastClosed:exchange.lastClosed??null,sessionNetPnl:exchange.daily,lastError:exchange.lastError,lastCycle:exchange.lastCycle,managed:[...exchange.owned.keys()],maxNotional:MAX_NOTIONAL,storageHealthy,fastDemo:FAST_DEMO,retrying:Date.now()<exchange.retryAt,stopReason:exchange.stopReason};}
   function responseError(res,e){res.status(409).json({success:false,code:e.code??null,error:e.message});}
   app.get("/api/futures-demo/exchange/status",guard,async(req,res)=>{
     try{const a=await request("/fapi/v3/account",{},true),p=await positions(),u=a.assets?.find(x=>x.asset==="USDT");
       res.json({success:true,...exchangeState(),walletBalance:u?.walletBalance??null,availableBalance:u?.availableBalance??null,positions:p.map(x=>({symbol:x.symbol,side:signSide(x),quantity:x.positionAmt,entry:x.entryPrice,unrealizedPnl:x.unRealizedProfit,managed:exchange.owned.has(x.symbol)}))});
     }catch(e){responseError(res,e);}
   });
+  app.get("/api/futures-demo/exchange/history",guard,async(req,res)=>{try{res.json({success:true,...await closedHistory()});}catch(e){responseError(res,e);}});
   app.post("/api/futures-demo/exchange/open",guard,async(req,res)=>{
     if(req.body.confirm!=="BINANCE_DEMO_ONLY")return res.status(400).json({success:false,error:"Demo confirmation required"});
     try{const o=await exchangeTask(()=>openExchange(req.body.symbol,req.body.side));res.json({success:true,...exchangeState(),order:o});}catch(e){responseError(res,e);}
@@ -479,9 +565,9 @@ function mount(app,auth){
   });
   app.post("/api/futures-demo/exchange/start",guard,async(req,res)=>{
     if(req.body.confirm!=="BINANCE_DEMO_ONLY")return res.status(400).json({success:false,error:"Demo confirmation required"});
-    try{await exchangeTask(async()=>{if(exchange.bootPending)throw Error("Startup reconciliation pending");if(lastError||!lastCycle||Date.now()-lastCycle>30000)throw Error("Market data unavailable");await syncDaily();if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");if(exchange.owned.size)throw Error("Unreconciled positions; inspect Binance");const a=await request("/fapi/v3/account",{},true);if(a.canTrade===false)throw Error("Account cannot trade");if((await positions()).length)throw Error("Close existing positions before starting automatic demo mode");exchange.enabled=true;exchange.bootPending=false;exchange.bootReconciled=true;exchange.stopReason=null;exchange.retryAt=0;});res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}
+    try{await exchangeTask(async()=>{if(exchange.bootPending)throw Error("Startup reconciliation pending");if(lastError||!lastCycle||Date.now()-lastCycle>30000)throw Error("Market data unavailable");await syncDaily();if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");if(exchange.owned.size)throw Error("Unreconciled positions; inspect Binance");const a=await request("/fapi/v3/account",{},true);if(a.canTrade===false)throw Error("Account cannot trade");if((await positions()).length)throw Error("Close existing positions before starting automatic demo mode");persistIntent(true);exchange.enabled=true;exchange.bootPending=false;exchange.bootReconciled=true;exchange.stopReason=null;exchange.retryAt=0;});res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}
   });
-  app.post("/api/futures-demo/exchange/stop",guard,(req,res)=>{exchange.enabled=false;exchange.bootPending=false;exchange.stopReason="MANUAL_STOP";res.json({success:true,...exchangeState()});});
+  app.post("/api/futures-demo/exchange/stop",guard,(req,res)=>{exchange.enabled=false;exchange.stopReason="MANUAL_STOP";try{persistIntent(false);res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}});
   app.post("/api/futures-demo/order-test",guard,async(req,res)=>{
     if(req.body.confirm!=="VALIDATION_ONLY"||!SYMBOLS.includes(req.body.symbol)||!["LONG","SHORT"].includes(req.body.side))return res.status(400).json({success:false,error:"Invalid validation request"});
     if(testBusy||Date.now()-lastTest<15000)return res.status(429).json({success:false,error:"Test rate limit"});
@@ -494,9 +580,7 @@ function mount(app,auth){
       const f=m.filters.find(x=>x.filterType==="MARKET_LOT_SIZE")||m.filters.find(x=>x.filterType==="LOT_SIZE");
       const min=Number(m.filters.find(x=>x.filterType==="MIN_NOTIONAL")?.notional||0),step=Number(f?.stepSize),price=Number(side==="BUY"?book.askPrice:book.bidPrice);
       if(!positive(step)||!positive(price)||!positive(Number(f?.minQty)))throw Error("Market size rules unavailable");
-      const decimals=(String(f.stepSize).split(".")[1]||"").replace(/0+$/,"").length;
-      const qty=Math.ceil(Math.max(Number(f.minQty),min*1.03/price)/step-1e-10)*step;
-      if(!positive(qty)||qty>Number(f.maxQty)||qty*price>200)throw Error("Test quantity outside safety limit");
+      const sized=sizeFor(m,price),qty=Number(sized.quantity),decimals=precision(f.stepSize);
       const positionSide=mode.dualSidePosition===true||mode.dualSidePosition==="true"?req.body.side:"BOTH";
       await request("/fapi/v1/order/test",{symbol,side,positionSide,type:"MARKET",quantity:qty.toFixed(decimals)},true,"POST");
       res.json({success:true,mode:"VALIDATION_ONLY",symbol,side:req.body.side,quantity:qty.toFixed(decimals),estimatedNotional:qty*price,orderExecution:false});
