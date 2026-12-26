@@ -4,6 +4,7 @@ const path = require("node:path");
 const BASE = "https://demo-fapi.binance.com";
 const SYMBOLS = ["BTCUSDT","ETHUSDT","DOGEUSDT"];
 const SETTINGS = Object.freeze({initialBalance:10000,notional:10,maxPositions:3,stopPercent:0.4,targetPercent:0.8,feeRate:0.0005,lossLimit:1,cooldownMs:60000,maxHoldMs:300000,cycleMs:5000});
+const FILTER = Object.freeze({maxAtrPct:0.25,maxFiveRangePct:0.65,minEfficiency:0.35,maxSpreadPct:0.15,maxDriftPct:0.25,maxQuoteJumpPct:0.30,shockPauseMs:60000});
 const positive = n => Number.isFinite(n) && n > 0;
 function ema(a,n) { const k=2/(n+1); return a.reduce((p,x,i)=>i===0?x:p+(x-p)*k,0); }
 function rsi(a,n=14) {
@@ -12,6 +13,26 @@ function rsi(a,n=14) {
   for(let i=1;i<=n;i++){ const d=a[i]-a[i-1]; g+=Math.max(d,0)/n; l+=Math.max(-d,0)/n; }
   for(let i=n+1;i<a.length;i++){const d=a[i]-a[i-1];g=(g*(n-1)+Math.max(d,0))/n;l=(l*(n-1)+Math.max(-d,0))/n;}
   return l===0?(g===0?50:100):100-100/(1+g/l);
+}
+function volatility(candles){
+  const last=candles.at(-1),base=last?.close;
+  if(!positive(base)||candles.length<16||candles.some(c=>![c.high,c.low,c.close].every(positive)||c.high<c.low||c.close>c.high||c.close<c.low))throw Error("Invalid volatility candles");
+  const recent=candles.slice(-15),tr=recent.slice(1).map((c,i)=>Math.max(c.high-c.low,Math.abs(c.high-recent[i].close),Math.abs(c.low-recent[i].close)));
+  const atrPct=tr.reduce((a,b)=>a+b,0)/tr.length/base*100;
+  const five=candles.slice(-5),fiveRangePct=(Math.max(...five.map(c=>c.high))-Math.min(...five.map(c=>c.low)))/base*100;
+  const ten=candles.slice(-11).map(c=>c.close),travel=ten.slice(1).reduce((a,p,i)=>a+Math.abs(p-ten[i]),0);
+  const efficiency=travel>0?Math.abs(ten.at(-1)-ten[0])/travel:0;
+  const reason=atrPct>FILTER.maxAtrPct||fiveRangePct>FILTER.maxFiveRangePct?"HIGH_VOLATILITY":efficiency<FILTER.minEfficiency?"CHOPPY_MARKET":null;
+  return {atrPct,fiveRangePct,efficiency,reason,reference:base};
+}
+function entryBlock(sig,q,now,shockUntil=0){
+  if(!sig||!q||!positive(q.bid)||!positive(q.ask)||q.ask<q.bid||!Number.isFinite(q.at)||now-q.at>12000||!Number.isFinite(sig.candleTime)||now-sig.candleTime>180000)return "STALE_DATA";
+  if(!sig.volatility||!positive(sig.volatility.reference))return "MISSING_FILTER";
+  if(sig.volatility.reason)return sig.volatility.reason;
+  if(now<shockUntil)return "PRICE_SHOCK";
+  if((q.ask-q.bid)/q.bid*100>FILTER.maxSpreadPct)return "WIDE_SPREAD";
+  if(Math.abs((q.bid+q.ask)/2-sig.volatility.reference)/sig.volatility.reference*100>FILTER.maxDriftPct)return "PRICE_DRIFT";
+  return null;
 }
 function analyze(rows,now) {
   const closed=rows.filter(x=>Array.isArray(x)&&Number(x[6])<now).slice(-100);
@@ -23,7 +44,8 @@ function analyze(rows,now) {
   let signal="HOLD";
   if(e20>e50 && previous<=50 && rs>50 && rs<70) signal="LONG";
   if(e20<e50 && previous>=50 && rs<50 && rs>30) signal="SHORT";
-  return {signal,ema20:e20,ema50:e50,rsi:rs,candleTime};
+  const v=volatility(closed.map(x=>({high:Number(x[2]),low:Number(x[3]),close:Number(x[4])})));
+  return {signal:v.reason?"HOLD":signal,rawSignal:signal,ema20:e20,ema50:e50,rsi:rs,candleTime,volatility:v};
 }
 function pnl(p,price) { return (p.side==="LONG"?1:-1)*(price-p.entry)*p.quantity-SETTINGS.feeRate*(p.entry+price)*p.quantity; }
 function createPaper(){
@@ -67,6 +89,18 @@ function selfTest(){
   const assert=require("node:assert/strict"),now=Date.now();
   const p=createPaper(),q=new Map();
   assert.equal(rsi(Array(30).fill(10)),50);
+  const trend=Array.from({length:30},(_,i)=>({close:100+i*.02,high:100+i*.02+.02,low:100+i*.02-.02}));
+  const choppy=Array.from({length:30},(_,i)=>({close:100+(i%2)*.04,high:100+(i%2)*.04+.02,low:100+(i%2)*.04-.02}));
+  const volatile=trend.map(c=>({...c,high:c.close+1,low:c.close-1}));
+  assert.equal(volatility(trend).reason,null);
+  assert.equal(volatility(choppy).reason,"CHOPPY_MARKET");
+  assert.equal(volatility(volatile).reason,"HIGH_VOLATILITY");
+  const ref=trend.at(-1).close,sg={candleTime:now,volatility:volatility(trend)},quote={bid:ref,ask:ref+.01,at:now};
+  assert.equal(entryBlock(sg,quote,now),null);
+  assert.equal(entryBlock(sg,{...quote,ask:ref+1},now),"WIDE_SPREAD");
+  assert.equal(entryBlock(sg,{bid:ref+1,ask:ref+1.01,at:now},now),"PRICE_DRIFT");
+  assert.equal(entryBlock(sg,quote,now,now+1000),"PRICE_SHOCK");
+  assert.equal(entryBlock(sg,{...quote,at:now-13000},now),"STALE_DATA");
   assert.equal(p.step("BTCUSDT",{bid:100,ask:100,at:now},{signal:"LONG",candleTime:now},now),undefined);
   assert.equal(p.positions.size,0);
   p.setEnabled(true);
@@ -81,11 +115,11 @@ function selfTest(){
   p.step("BTCUSDT",{bid:100,ask:100,at:now+2},{signal:"LONG",candleTime:now+2},now+2);
   assert.equal(p.positions.size,0);
   p.setEnabled(false);assert.equal(p.snapshot(q).enabled,false);
-  return {passed:true,cases:10};
+  return {passed:true,cases:18};
 }
 const testResult=selfTest();
 function mount(app,auth){
-  const paper=createPaper(),quotes=new Map(),signals=new Map();
+  const paper=createPaper(),quotes=new Map(),signals=new Map(),shockUntil=new Map();
   let busy=false,lastCycle=null,lastError=null,marketFailures=0,marketRetryAt=0,testBusy=false,lastTest=0,signalFetched=0;
   async function request(endpoint,params={},signed=false,method="GET"){
     const allowedGet=["/fapi/v1/time","/fapi/v1/klines","/fapi/v1/ticker/bookTicker","/fapi/v1/exchangeInfo","/fapi/v3/account","/fapi/v1/positionSide/dual","/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders","/fapi/v1/order","/fapi/v1/userTrades"];
@@ -184,7 +218,7 @@ function mount(app,auth){
     if(owned){await settle(symbol,owned);exchange.owned.delete(symbol);exchange.lastClose.set(symbol,Date.now());}
     return exchange.lastOrder;
   }
-  async function openExchange(symbol,side){
+  async function openExchange(symbol,side,automatic=false){
     if(!SYMBOLS.includes(symbol)||!["LONG","SHORT"].includes(side))throw Error("Invalid symbol or side");
     if(process.env.BINANCE_MODE!=="FUTURES_DEMO")throw Error("Demo mode required");
     if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");
@@ -210,6 +244,12 @@ function mount(app,auth){
     let attempted=false;
     try{
       await request("/fapi/v1/order/test",params,true,"POST");
+      if(automatic){
+        if(!exchange.enabled)return null;
+        const fresh=await request("/fapi/v1/ticker/bookTicker",{symbol});
+        const current={bid:Number(fresh.bidPrice),ask:Number(fresh.askPrice),at:Date.now()},sig=signals.get(symbol);
+        if(!exchange.enabled||!sig||sig.signal!==side||entryBlock(sig,current,Date.now(),shockUntil.get(symbol)||0)||lastError)return null;
+      }
       attempted=true;
       const order=await submitMarket(params);
       if(order.status!=="FILLED"||!positive(Number(order.executedQty)))throw Error("Entry fill not confirmed");
@@ -271,8 +311,9 @@ function mount(app,auth){
           if(!sig||!q||!["LONG","SHORT"].includes(sig.signal)||now-sig.candleTime>180000||now-q.at>12000||
              exchange.owned.has(symbol)||actual.some(p=>p.symbol===symbol)||exchange.lastCandle.get(symbol)===sig.candleTime||
              now-(exchange.lastClose.get(symbol)??-Infinity)<SETTINGS.cooldownMs)continue;
+          if(entryBlock(sig,q,Date.now(),shockUntil.get(symbol)||0))continue;
           exchange.lastCandle.set(symbol,sig.candleTime);
-          await openExchange(symbol,sig.signal);
+          await openExchange(symbol,sig.signal,true);
         }
       }
       exchange.lastCycle=now;
@@ -283,7 +324,9 @@ function mount(app,auth){
     try{
       const book=await Promise.all(SYMBOLS.map(async symbol=>[symbol,await request("/fapi/v1/ticker/bookTicker",{symbol})]));
       const now=Date.now();
-      for(const [symbol,b] of book){const bid=Number(b.bidPrice),ask=Number(b.askPrice);if(!positive(bid)||!positive(ask)||ask<bid)throw Error("Invalid market quote");quotes.set(symbol,{bid,ask,at:now});}
+      for(const [symbol,b] of book){const bid=Number(b.bidPrice),ask=Number(b.askPrice);if(!positive(bid)||!positive(ask)||ask<bid)throw Error("Invalid market quote");const prev=quotes.get(symbol);
+        if(prev&&now-prev.at<=15000){const mid=(bid+ask)/2,old=(prev.bid+prev.ask)/2;if(positive(old)&&Math.abs(mid-old)/old*100>FILTER.maxQuoteJumpPct)shockUntil.set(symbol,now+FILTER.shockPauseMs);}
+        quotes.set(symbol,{bid,ask,at:now});}
       // Exits are evaluated before fetching new candles.
       for(const symbol of SYMBOLS)if(paper.positions.has(symbol))paper.step(symbol,quotes.get(symbol),null,now);
       if(now-signalFetched>=15000){
@@ -303,8 +346,8 @@ function mount(app,auth){
   app.get("/api/futures-demo/status",(req,res)=>{
     const now=Date.now();
     res.json({success:true,network:"Binance USD-M Futures Demo",mode:"PAPER_SIMULATION",orderExecution:false,
-      sessionOnly:true,settings:SETTINGS,selfTest:testResult,lastCycle,lastError,marketHealthy:lastCycle!==null&&now-lastCycle<30000&&!lastError,
-      signals:SYMBOLS.map(symbol=>{const q=quotes.get(symbol),s=signals.get(symbol);return {symbol,...(s||{signal:"HOLD"}),bid:q&&now-q.at<=12000?q.bid:null,ask:q&&now-q.at<=12000?q.ask:null};}),...paper.snapshot(quotes,now)});
+      sessionOnly:true,settings:SETTINGS,volatilityFilter:FILTER,selfTest:testResult,lastCycle,lastError,marketHealthy:lastCycle!==null&&now-lastCycle<30000&&!lastError,
+      signals:SYMBOLS.map(symbol=>{const q=quotes.get(symbol),s=signals.get(symbol);const blocked=entryBlock(s,q,now,shockUntil.get(symbol)||0);return {symbol,...(s||{signal:"HOLD"}),signal:blocked?"HOLD":s.signal,entryBlocked:blocked,bid:q&&now-q.at<=12000?q.bid:null,ask:q&&now-q.at<=12000?q.ask:null};}),...paper.snapshot(quotes,now)});
   });
   function guard(req,res,next){if(!auth(req))return res.status(401).json({success:false,error:"Unauthorized"});next();}
   app.post("/api/futures-demo/paper/start",guard,(req,res)=>{
@@ -369,4 +412,4 @@ function mount(app,auth){
     finally{testBusy=false;}
   });
 }
-module.exports={mount,selfTest,createPaper,analyze,rsi,pnl};
+module.exports={mount,selfTest,createPaper,analyze,rsi,pnl,volatility,entryBlock};
