@@ -121,7 +121,7 @@ async function futuresCheck(req, res) {
   try {
     const account = await futuresRead("/fapi/v3/account", true);
     if (!Array.isArray(account.assets) || !Array.isArray(account.positions)) throw new Error("Unexpected Futures account response");
-    res.json({ success: true, network: "Binance USD-M Futures Demo", authenticated: true, readOnly: true, orderExecution: false });
+    res.json({ success: true, network: "Binance USD-M Futures Demo", authenticated: true, readOnlyCheck: true, orderExecution: true, executionVerified: false });
   } catch (error) {
     res.status(502).json({ success: false, network: "Binance USD-M Futures Demo", code: error.binanceCode ?? null, error: error.message, orderExecution: false });
   }
@@ -150,7 +150,8 @@ app.get("/", (req, res) => {
     name: "Naksab 1",
     status: "online",
     network: FUTURES_DEMO ? "Binance USD-M Futures Demo" : "Binance Spot Testnet",
-    orderExecution: !FUTURES_DEMO
+    orderExecution: true,
+    ...(FUTURES_DEMO ? { executionVerified: false, executionRoute: "/api/futures-demo/exchange/status" } : {})
   });
 });
 
@@ -159,8 +160,9 @@ app.get("/api/status", (req, res) => {
     connected: true,
     engine: "Naksab 1",
     network: MODE,
-    autoEnabled,
-    orderExecution: !FUTURES_DEMO,
+    autoEnabled: FUTURES_DEMO ? null : autoEnabled,
+    orderExecution: true,
+    ...(FUTURES_DEMO ? { executionVerified: false, executionRoute: "/api/futures-demo/exchange/status" } : {}),
     symbols: SYMBOLS
   });
 });
