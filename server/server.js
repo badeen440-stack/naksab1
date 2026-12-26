@@ -9,6 +9,12 @@ app.use(cors());
 app.use(express.json());
 
 const BASE = "https://testnet.binance.vision";
+const FUTURES_BASE = "https://demo-fapi.binance.com";
+const MODE = process.env.BINANCE_MODE || "SPOT_TESTNET";
+if (!["SPOT_TESTNET", "FUTURES_DEMO"].includes(MODE)) {
+  throw new Error("Unsupported BINANCE_MODE; live trading is not supported");
+}
+const FUTURES_DEMO = MODE === "FUTURES_DEMO";
 const SYMBOLS = ["BTCUSDT", "ETHUSDT", "DOGEUSDT"];
 const LEGACY = new Set(["7604410", "7758007"]);
 const MAX_BUY = 10;
@@ -32,8 +38,8 @@ function auth(req) {
 }
 
 function credentials() {
-  const key = process.env.BINANCE_API_KEY;
-  const secret = process.env.BINANCE_API_SECRET;
+  const key = (process.env.BINANCE_API_KEY || "").trim();
+  const secret = (process.env.BINANCE_API_SECRET || "").trim();
   if (!key || !secret) throw new Error("Binance API keys missing");
   return { key, secret };
 }
@@ -81,11 +87,68 @@ async function binance(method, path, values = {}, signed = false) {
   return data;
 }
 
+// Read-only Futures diagnostics; never route a Spot order to Futures.
+async function futuresRead(path, signed = false) {
+  if (!["/fapi/v1/time", "/fapi/v3/account"].includes(path)) throw new Error("Unsupported Futures diagnostic");
+  let query = "";
+  const headers = { Accept: "application/json" };
+  if (signed) {
+    const { key, secret } = credentials();
+    const clock = await futuresRead("/fapi/v1/time");
+    if (!Number.isSafeInteger(clock.serverTime) || clock.serverTime <= 0) throw new Error("Invalid Binance server time");
+    const params = new URLSearchParams({ recvWindow: "5000", timestamp: String(clock.serverTime) });
+    const payload = params.toString();
+    const signature = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("hex");
+    query = "?" + payload + "&signature=" + signature;
+    headers["X-MBX-APIKEY"] = key;
+  }
+  const response = await fetch(FUTURES_BASE + path + query, {
+    method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(8000), cache: "no-store"
+  });
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error("Binance returned a non-JSON response (" + response.status + ")"); }
+  if (!response.ok || (typeof data.code === "number" && data.code < 0)) {
+    const error = new Error(data.msg || "Binance HTTP " + response.status);
+    error.binanceCode = typeof data.code === "number" ? data.code : null;
+    throw error;
+  }
+  return data;
+}
+
+async function futuresCheck(req, res) {
+  res.set("Cache-Control", "no-store");
+  try {
+    const account = await futuresRead("/fapi/v3/account", true);
+    if (!Array.isArray(account.assets) || !Array.isArray(account.positions)) throw new Error("Unexpected Futures account response");
+    res.json({ success: true, network: "Binance USD-M Futures Demo", authenticated: true, readOnly: true, orderExecution: false });
+  } catch (error) {
+    res.status(502).json({ success: false, network: "Binance USD-M Futures Demo", code: error.binanceCode ?? null, error: error.message, orderExecution: false });
+  }
+}
+
+app.get("/api/futures-demo/check", (req, res) => {
+  if (!FUTURES_DEMO) return res.status(409).json({ success: false, error: "Futures Demo mode is not configured" });
+  return futuresCheck(req, res);
+});
+
+// Isolate legacy Spot handlers while the Futures integration is verified.
+app.use((req, res, next) => {
+  if (!FUTURES_DEMO) return next();
+  if (req.method === "GET" && req.path === "/api/binance-testnet/check") return futuresCheck(req, res);
+  if (req.path.startsWith("/api/binance-testnet/") || req.path === "/api/monitor" ||
+      req.path === "/api/signals" || req.path === "/api/auto/start") {
+    return res.status(409).json({ success: false, mode: MODE, error: "Legacy Spot endpoint disabled during Futures Demo verification" });
+  }
+  return next();
+});
+
 app.get("/", (req, res) => {
   res.json({
     name: "Naksab 1",
     status: "online",
-    network: "Binance Spot Testnet"
+    network: FUTURES_DEMO ? "Binance USD-M Futures Demo" : "Binance Spot Testnet",
+    orderExecution: !FUTURES_DEMO
   });
 });
 
@@ -93,8 +156,9 @@ app.get("/api/status", (req, res) => {
   res.json({
     connected: true,
     engine: "Naksab 1",
-    network: "TESTNET",
+    network: MODE,
     autoEnabled,
+    orderExecution: !FUTURES_DEMO,
     symbols: SYMBOLS
   });
 });
@@ -454,8 +518,9 @@ app.get("/api/monitor", async (req, res) => {
 app.get("/api/auto/status", (req, res) => {
   res.json({
     success: true,
-    mode: "TESTNET",
+    mode: MODE,
     enabled: autoEnabled,
+    orderExecution: !FUTURES_DEMO,
     maxBuyUSDT: MAX_BUY,
     stopLossPercent: STOP_LOSS,
     takeProfitPercent: TAKE_PROFIT,
@@ -477,7 +542,7 @@ app.post("/api/auto/stop", (req, res) => {
 });
 
 async function autoCycle() {
-  if (!autoEnabled || autoBusy) return;
+  if (FUTURES_DEMO || !autoEnabled || autoBusy) return;
   autoBusy = true;
 
   try {
@@ -552,5 +617,5 @@ app.post("/api/demo-state", (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Naksab 1 TESTNET server running on port ${PORT}`);
+  console.log(`Naksab 1 ${MODE} server running on port ${PORT}`);
 });
