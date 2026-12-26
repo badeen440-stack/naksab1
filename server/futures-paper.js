@@ -193,6 +193,7 @@ function mount(app,auth){
       else persistIntent(true);
     }catch(e){desired=false;storageHealthy=false;console.error("[demo] State storage unavailable");}
   }
+  console.info("[demo] Durable state",JSON.stringify({storageHealthy,desired}));
   function safetyDisable(){exchange.enabled=false;try{persistIntent(false);}catch(e){console.error("[demo] State storage unavailable");}}
   const skipped=new Map();
   let historyCache=null,historyAt=0,historyPending=null;
@@ -285,7 +286,7 @@ function mount(app,auth){
           const signed=side==="BUY"?qty:-qty;
           let g=groups.get(key);
           if(!g){
-            if(!ids.has(String(t.orderId))||real!==0){if(real!==0)incomplete=true;continue;}
+            if(!ids.has(String(t.orderId))||real!==0||(key==="LONG"&&side!=="BUY")||(key==="SHORT"&&side!=="SELL")){if(real!==0)incomplete=true;continue;}
             g={symbol,side:side==="BUY"?"LONG":"SHORT",quantity:0,netPnl:0,fees:0,openedAt:at,entryOrderId:String(t.orderId),mixed:false};
             groups.set(key,g);
           }
@@ -312,10 +313,14 @@ function mount(app,auth){
     if(!q||now-q.at>12000)return false;
     const price=p.side==="LONG"?q.bid:q.ask;
     if(!positive(price))return false;
-    const fills=await request("/fapi/v1/userTrades",{symbol,startTime:Math.max(0,p.exchangeTime-10000),limit:1000},true);
-    const entry=Array.isArray(fills)?fills.filter(t=>String(t.orderId)===String(p.orderId)):[];
-    if(!entry.length||entry.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))))return false;
-    const fee=entry.reduce((n,t)=>n+Math.max(0,Number(t.commission)),0);
+    if(!Number.isFinite(p.entryFees)){
+      const fills=await request("/fapi/v1/userTrades",{symbol,startTime:Math.max(0,p.exchangeTime-10000),limit:1000},true);
+      const entry=Array.isArray(fills)?fills.filter(t=>String(t.orderId)===String(p.orderId)):[];
+      if(!entry.length||entry.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission)))||Math.abs(entry.reduce((n,t)=>n+Number(t.qty),0)-p.quantity)>Math.max(1e-9,p.quantity*1e-6))return false;
+      p.entryFees=entry.reduce((n,t)=>n+Math.max(0,Number(t.commission)),0);
+    }
+    if(Date.now()-q.at>12000)return false;
+    const fee=p.entryFees;
     const rate=Math.max(SETTINGS.feeRate,fee/(p.entry*p.quantity));
     const gross=(p.side==="LONG"?1:-1)*(price-p.entry)*p.quantity;
     return gross-fee-price*p.quantity*(rate+0.0003)>0;
@@ -370,7 +375,7 @@ function mount(app,auth){
     if(exchange.bootPending)throw Error("Startup reconciliation pending");
     if(!storageHealthy)throw Error("Persistent state unavailable");
     await syncDaily();
-    if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");
+    if(exchange.daily<=-SETTINGS.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";const e=Error("Session loss limit reached");e.lossLimit=true;throw e;}
     if(exchange.owned.has(symbol))throw Error("Managed position awaiting reconciliation");
     const [all,info,book,mode,account]=await Promise.all([positions(),request("/fapi/v1/exchangeInfo"),request("/fapi/v1/ticker/bookTicker",{symbol}),request("/fapi/v1/positionSide/dual",{},true),request("/fapi/v3/account",{},true)]);
     if(account.canTrade===false)throw Error("Binance account cannot trade");
@@ -438,7 +443,8 @@ function mount(app,auth){
     try{const result=await fn();exchange.lastError=null;exchange.failures=0;exchange.retryAt=0;return result;}
     catch(e){
       exchange.lastError=e.message;
-      if(background&&e.readRetry&&exchange.stopReason!=="ORDER_SAFETY"){
+      if(e.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";}
+      else if(background&&e.readRetry&&exchange.stopReason!=="ORDER_SAFETY"){
         exchange.failures++;exchange.retryAt=Date.now()+Math.min(120000,5000*2**Math.min(exchange.failures,4));
         console.warn("[demo] Read retry scheduled",String(e.code??"network"));
       }else{
@@ -474,7 +480,8 @@ function mount(app,auth){
           exchange.enabled=false;throw Error("External change to managed position; inspect Binance");
         }
         const active=await algos(symbol);
-        if(!p.ids.every(id=>active.some(o=>o.clientAlgoId===id))){safetyDisable();exchange.stopReason="ORDER_SAFETY";await closeExchange(symbol,p.side);continue;}
+        const protection=active.filter(o=>p.ids.includes(o.clientAlgoId)&&String(o.closePosition)==="true"&&o.side===(p.side==="LONG"?"SELL":"BUY")&&o.positionSide===(x.positionSide||"BOTH"));
+        if(protection.length!==2||!protection.some(o=>(o.orderType||o.type)==="STOP_MARKET")||!protection.some(o=>(o.orderType||o.type)==="TAKE_PROFIT_MARKET")){safetyDisable();exchange.stopReason="ORDER_SAFETY";await closeExchange(symbol,p.side);continue;}
         if(await profitableAfterTime(symbol,p,now))await closeExchange(symbol,p.side);
       }
       if(exchange.daily<=-SETTINGS.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";}
@@ -488,7 +495,7 @@ function mount(app,auth){
              now-(exchange.lastClose.get(symbol)??-Infinity)<SETTINGS.cooldownMs)continue;
           if(entryBlock(sig,q,Date.now(),shockUntil.get(symbol)||0))continue;
           if(skipped.get(symbol)?.candleTime===sig.candleTime)continue;
-          let opened;try{opened=await openExchange(symbol,sig.signal,true);}catch(e){if(e.sizeBlocked){skipped.set(symbol,{candleTime:sig.candleTime,reason:"SIZE_CAP"});continue;}throw e;}
+          let opened;try{opened=await openExchange(symbol,sig.signal,true);}catch(e){if(e.sizeBlocked){skipped.set(symbol,{candleTime:sig.candleTime,reason:"SIZE_CAP"});continue;}if(e.lossLimit)break;throw e;}
           if(opened){exchange.lastCandle.set(symbol,sig.candleTime);skipped.delete(symbol);break;}
         }
       }
@@ -580,10 +587,10 @@ function mount(app,auth){
       const f=m.filters.find(x=>x.filterType==="MARKET_LOT_SIZE")||m.filters.find(x=>x.filterType==="LOT_SIZE");
       const min=Number(m.filters.find(x=>x.filterType==="MIN_NOTIONAL")?.notional||0),step=Number(f?.stepSize),price=Number(side==="BUY"?book.askPrice:book.bidPrice);
       if(!positive(step)||!positive(price)||!positive(Number(f?.minQty)))throw Error("Market size rules unavailable");
-      const sized=sizeFor(m,price),qty=Number(sized.quantity),decimals=precision(f.stepSize);
+      const sized=sizeFor(m,price),qty=Number(sized.quantity);
       const positionSide=mode.dualSidePosition===true||mode.dualSidePosition==="true"?req.body.side:"BOTH";
-      await request("/fapi/v1/order/test",{symbol,side,positionSide,type:"MARKET",quantity:qty.toFixed(decimals)},true,"POST");
-      res.json({success:true,mode:"VALIDATION_ONLY",symbol,side:req.body.side,quantity:qty.toFixed(decimals),estimatedNotional:qty*price,orderExecution:false});
+      await request("/fapi/v1/order/test",{symbol,side,positionSide,type:"MARKET",quantity:sized.quantity},true,"POST");
+      res.json({success:true,mode:"VALIDATION_ONLY",symbol,side:req.body.side,quantity:sized.quantity,estimatedNotional:qty*price,orderExecution:false});
     }catch(e){res.status(502).json({success:false,code:e.code??null,error:e.message,orderExecution:false});}
     finally{testBusy=false;}
   });
