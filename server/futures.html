@@ -5,19 +5,27 @@
 </style></head><body>
 <h1>نكسب 1 · Futures Scalping</h1>
 <p class="muted">Binance USD-M Futures Demo · BTC / ETH / DOGE</p>
-<section><h2 class="amber">المحاكاة فقط — لا تُرسل أوامر تنفيذ</h2><div id="status">جاري الفحص...</div><p id="updated" class="muted"></p></section>
+<section><h2 class="amber">حالة السوق والمحاكاة</h2><div id="status">جاري الفحص...</div><p id="updated" class="muted"></p></section>
 <div class="grid"><section class="metric">الرصيد الافتراضي <bdi class="num" id="balance">--</bdi></section><section class="metric">الربح المحقق الافتراضي <bdi class="num" id="pnl">--</bdi></section><section class="metric">المراكز المفتوحة <bdi class="num" id="count">--</bdi></section><section class="metric">حالة المحاكاة <span class="num" id="enabled">--</span></section></div>
 <section><h2>إشارات السوق · شمعة دقيقة مغلقة</h2><div id="signals">--</div></section>
-<section><h2>إدارة المحاكاة</h2><p class="muted">ثلاثة مراكز كحد أقصى، 10 USDT قيمة افتراضية لكل مركز، وقف خسارة 0.4%، هدف 0.8%، تكلفة مفترضة 0.05% لكل جانب، حد خسارة يومي 1 USDT. إيقاف المحاكاة يمنع الدخول الجديد ويستمر فحص المخارج. البيانات تُصفّر عند إعادة تشغيل السيرفر.</p>
+<section><h2>إدارة المحاكاة الداخلية (اختياري)</h2><p class="muted">ثلاثة مراكز كحد أقصى، 10 USDT قيمة افتراضية لكل مركز، وقف خسارة 0.4%، هدف 0.8%، تكلفة مفترضة 0.05% لكل جانب، حد خسارة يومي 1 USDT. إيقاف المحاكاة يمنع الدخول الجديد ويستمر فحص المخارج. البيانات تُصفّر عند إعادة تشغيل السيرفر.</p>
 <label for="token">رمز الحماية DEMO_ORDER_TOKEN</label><input id="token" type="password" autocomplete="off" placeholder="أدخل رمز الحماية الخاص بك">
 <div class="grid"><button id="start" onclick="act('paper/start',{confirm:'PAPER_ONLY'})">تشغيل المحاكاة</button><button class="stop" onclick="act('paper/stop',{})">إيقاف الدخول الجديد</button></div>
 <p id="message" class="wrap" role="status"></p>
 </section>
 <section><h2>المراكز الافتراضية</h2><div id="positions">--</div></section>
-<section><h2>رصيد ومراكز حساب Binance Demo الفعلية</h2><p class="muted">قراءة فقط. هذه البيانات منفصلة عن المحاكاة.</p><button class="secondary" onclick="account()">عرض الحساب التجريبي</button><div id="account" class="wrap"></div></section>
+<section><h2 class="green">التداول على Binance Futures Demo</h2>
+<p class="muted">صفقات برصيد تجريبي فقط، تظهر في Binance Demo. القيمة المستهدفة 10 USDT، وقد ترتفع بحسب حد Binance الأدنى حتى 200 USDT لكل مركز. لا يغير البوت الرافعة المالية. لا تخلط صفقات البوت والصفقات اليدوية في العملة نفسها. عند إعادة تشغيل السيرفر يتوقف الدخول التلقائي.</p>
+<label for="exSymbol">العملة</label><select id="exSymbol"><option>DOGEUSDT</option><option>ETHUSDT</option><option>BTCUSDT</option></select>
+<div class="grid"><button onclick="openDemo('LONG')">فتح LONG تجريبي</button><button class="stop" onclick="openDemo('SHORT')">فتح SHORT تجريبي</button></div>
+<div class="grid"><button onclick="startDemo()">تشغيل التداول الآلي Demo</button><button class="stop" onclick="demoAction('stop',{})">إيقاف الدخول الآلي</button></div>
+<button class="secondary" onclick="demoStatus()">تحديث رصيد ومراكز Binance</button>
+<p id="exMessage" class="wrap" role="status"></p><div id="exState" class="wrap">أدخل رمز الحماية ثم اضغط تحديث.</div>
+<p class="muted">وقف خسارة 0.4% وهدف 0.8% على المنصة، حد أقصى ثلاثة مراكز، وإغلاق المراكز التي يتابعها البوت بعد 5 دقائق. التنفيذ والحماية قد يرفضان من المنصة؛ عند الخطأ يتوقف الدخول الآلي. لا تترك مركزًا غير محمي.</p></section>
+<section><h2>رصيد ومراكز حساب Binance Demo الفعلية</h2><p class="muted">عرض قراءة للحساب. هذه البيانات منفصلة عن المحاكاة.</p><button class="secondary" onclick="account()">عرض الحساب التجريبي</button><div id="account" class="wrap"></div></section>
 <section><h2>اختبار قبول أمر Binance Demo</h2><p class="muted">الاختبار يراجع صلاحية الطلب وقواعد الحجم ولا يفتح صفقة في حساب Binance.</p><label for="symbol">العملة</label><select id="symbol"><option>BTCUSDT</option><option>ETHUSDT</option><option>DOGEUSDT</option></select><label for="side">الاتجاه</label><select id="side"><option>LONG</option><option>SHORT</option></select><button class="secondary" onclick="validateOrder()">اختبار الأمر فقط</button><p id="validation" class="wrap" role="status"></p></section>
 <section><h2>سجل المحاكاة</h2><div id="history">--</div></section>
-<footer>لا توجد أموال حقيقية أو صفقات فعلية في وضع المحاكاة. نتائج المحاكاة ليست ضمانًا للأداء.</footer>
+<footer>جميع التنفيذات في بيئة Binance Demo فقط. المحاكاة منفصلة. نتائج التجربة ليست ضمانًا للأداء.</footer>
 <script>
 const $=id=>document.getElementById(id);
 const fmt=(n,d=4)=>n==null||!Number.isFinite(Number(n))?'--':Number(n).toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d});
@@ -32,5 +40,44 @@ const h=$('history');h.replaceChildren();if(!d.history.length)h.textContent='ل�
 async function act(p,body){if(actionBusy)return;actionBusy=true;try{await api(p,body,true);$('message').textContent='تم · محاكاة فقط';await refresh();}catch(e){$('message').textContent=e.message;}finally{actionBusy=false;}}
 async function account(){try{const d=await api('account',null,true),a=$('account');a.replaceChildren();row(a,'رصيد USDT',fmt(d.walletBalance));row(a,'المتاح',fmt(d.availableBalance));row(a,'المراكز في Binance',String(d.openPositions.length));for(const p of d.openPositions)row(a,p.symbol,fmt(p.positionAmt,8));}catch(e){$('account').textContent=e.message;}}
 async function validateOrder(){if(actionBusy)return;actionBusy=true;try{$('validation').textContent='جاري الاختبار...';const d=await api('order-test',{symbol:$('symbol').value,side:$('side').value,confirm:'VALIDATION_ONLY'},true);$('validation').textContent='نجح اختبار '+d.symbol+' '+d.side+' · لم يتم فتح أي صفقة';}catch(e){$('validation').textContent='تعذر الاختبار: '+e.message;}finally{actionBusy=false;}}
-refresh();setInterval(refresh,5000);
+
+let exBusy=false,exReading=false,exSeen=false;
+async function demoStatus(){
+  if(exReading||!$('token').value.trim())return;
+  exReading=true;
+  try{
+    const d=await api('exchange/status',null,true),a=$('exState');a.replaceChildren();exSeen=true;
+    row(a,'حالة الدخول الآلي',d.enabled?'يعمل':'متوقف');
+    row(a,'رصيد Binance Demo',fmt(d.walletBalance)+' USDT');
+    row(a,'الرصيد المتاح',fmt(d.availableBalance)+' USDT');
+    row(a,'الربح المحقق الصافي في الجلسة',fmt(d.sessionNetPnl)+' USDT');
+    row(a,'عدد مراكز Binance',String(d.positions.length));
+    if(d.lastError)row(a,'آخر خطأ',d.lastError,'red');
+    if(d.lastOrder)row(a,'آخر أمر',d.lastOrder.symbol+' · '+d.lastOrder.status+' · '+d.lastOrder.action);
+    for(const p of d.positions){
+      row(a,p.symbol+' · '+p.side,fmt(p.unrealizedPnl)+' USDT');
+      row(a,'الكمية / الدخول',fmt(p.quantity,8)+' / '+fmt(p.entry,6));
+      if(['BTCUSDT','ETHUSDT','DOGEUSDT'].includes(p.symbol)){
+        const b=document.createElement('button');b.className='stop';b.textContent='إغلاق '+p.symbol+' '+p.side+' في Binance Demo';
+        b.onclick=()=>{if(confirm('تأكيد إغلاق هذا المركز التجريبي بالكامل؟'))demoAction('close',{symbol:p.symbol,side:p.side,confirm:'BINANCE_DEMO_ONLY'});};a.append(b);
+      }
+    }
+  }catch(e){$('exState').textContent='تعذر تحديث حساب Binance: '+e.message;}
+  finally{exReading=false;}
+}
+async function demoAction(action,body){
+  if(exBusy)return;exBusy=true;
+  $('exMessage').textContent='جاري إرسال الطلب إلى Binance Demo...';
+  try{
+    const d=await api('exchange/'+action,body,true);
+    $('exMessage').textContent=action==='open'?'تم تأكيد فتح '+d.order.symbol+' '+d.order.side+' وإرسال الحماية · رقم الأمر '+d.order.orderId:action==='start'?'تم تشغيل الدخول الآلي التجريبي':action==='stop'?'تم إيقاف الدخول الجديد؛ تظل حماية المراكز قائمة':'تم طلب الإغلاق والتحقق من المركز';
+  }catch(e){$('exMessage').textContent='تعذر التنفيذ: '+e.message;}
+  finally{exBusy=false;await demoStatus();}
+}
+function openDemo(side){
+  const symbol=$('exSymbol').value;
+  if(confirm('فتح '+side+' '+symbol+' في Binance Demo فقط؟ القيمة المستهدفة 10 USDT وقد تصل إلى 200 حسب الحد الأدنى.'))demoAction('open',{symbol,side,confirm:'BINANCE_DEMO_ONLY'});
+}
+function startDemo(){if(confirm('تشغيل التداول الآلي في Binance Demo فقط؟ حتى 3 مراكز وحد 200 USDT لكل مركز حسب الحد الأدنى.'))demoAction('start',{confirm:'BINANCE_DEMO_ONLY'});}
+refresh();setInterval(refresh,5000);setInterval(()=>{if(exSeen&&!exBusy)demoStatus();},15000);
 </script></body></html>
