@@ -127,6 +127,8 @@ async function futuresCheck(req, res) {
   }
 }
 
+if (FUTURES_DEMO) require("./futures-paper").mount(app, auth);
+
 app.get("/api/futures-demo/check", (req, res) => {
   if (!FUTURES_DEMO) return res.status(409).json({ success: false, error: "Futures Demo mode is not configured" });
   return futuresCheck(req, res);
