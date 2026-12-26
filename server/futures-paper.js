@@ -88,7 +88,7 @@ function mount(app,auth){
   const paper=createPaper(),quotes=new Map(),signals=new Map();
   let busy=false,lastCycle=null,lastError=null,marketFailures=0,marketRetryAt=0,testBusy=false,lastTest=0,signalFetched=0;
   async function request(endpoint,params={},signed=false,method="GET"){
-    const allowedGet=["/fapi/v1/time","/fapi/v1/klines","/fapi/v1/ticker/bookTicker","/fapi/v1/exchangeInfo","/fapi/v3/account","/fapi/v1/positionSide/dual","/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders","/fapi/v1/order"];
+    const allowedGet=["/fapi/v1/time","/fapi/v1/klines","/fapi/v1/ticker/bookTicker","/fapi/v1/exchangeInfo","/fapi/v3/account","/fapi/v1/positionSide/dual","/fapi/v3/positionRisk","/fapi/v1/openOrders","/fapi/v1/openAlgoOrders","/fapi/v1/order","/fapi/v1/userTrades"];
     if((method==="GET"&&!allowedGet.includes(endpoint))||(method==="POST"&&!["/fapi/v1/order/test","/fapi/v1/order","/fapi/v1/algoOrder"].includes(endpoint))||(method==="DELETE"&&endpoint!=="/fapi/v1/algoOrder")||!["GET","POST","DELETE"].includes(method))throw Error("Endpoint disabled");
     const query=new URLSearchParams(Object.entries(params).map(([k,v])=>[k,String(v)])),headers={Accept:"application/json"};
     if(signed){const key=(process.env.BINANCE_API_KEY||"").trim(),secret=(process.env.BINANCE_API_SECRET||"").trim();if(!key||!secret)throw Error("Missing credentials");
@@ -151,6 +151,25 @@ function mount(app,auth){
       catch{throw Error("Order not confirmed; "+e.message+"; check Binance positions before retry");}
     }
   }
+
+  async function settle(symbol,p){
+    const trades=await request("/fapi/v1/userTrades",{symbol,startTime:Math.max(0,p.exchangeTime-10000),limit:1000},true);
+    if(!Array.isArray(trades))throw Error("Trade history unavailable for "+symbol);
+    const fills=trades.filter(t=>String(t.orderId)===String(p.orderId));
+    if(!fills.length)throw Error("Entry fills not yet available for "+symbol);
+    const first=Math.min(...fills.map(t=>Number(t.time)));
+    const entrySide=p.side==="LONG"?"BUY":"SELL";
+    const exits=trades.filter(t=>Number(t.time)>=first&&t.side!==entrySide&&(t.positionSide==="BOTH"||t.positionSide===p.side));
+    const sumQty=a=>a.reduce((v,t)=>v+Number(t.qty),0);
+    const qty=sumQty(fills),out=sumQty(exits);
+    if(!positive(qty)||!Number.isFinite(out)||Math.abs(out-qty)>Math.max(1e-9,qty*1e-6))throw Error("Exit fills not reconciled for "+symbol);
+    const relevant=[...fills,...exits];
+    if(relevant.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))||!Number.isFinite(Number(t.realizedPnl))))throw Error("Unsupported commission asset or missing fill data");
+    const net=relevant.reduce((v,t)=>v+Number(t.realizedPnl)-Number(t.commission),0);
+    exchange.daily+=net;
+    exchange.lastClosed={symbol,side:p.side,netPnl:net,closedAt:Date.now()};
+    if(exchange.daily<=-SETTINGS.lossLimit)exchange.enabled=false;
+  }
   async function closeExchange(symbol,side){
     const rows=await positions(symbol),p=rows.find(x=>signSide(x)===side);
     if(p){
@@ -162,12 +181,14 @@ function mount(app,auth){
     }
     if(!(await positions(symbol)).length)await cancelOwned(symbol);
     const owned=exchange.owned.get(symbol);
-    if(owned){exchange.owned.delete(symbol);exchange.lastClose.set(symbol,Date.now());}
+    if(owned){await settle(symbol,owned);exchange.owned.delete(symbol);exchange.lastClose.set(symbol,Date.now());}
     return exchange.lastOrder;
   }
   async function openExchange(symbol,side){
     if(!SYMBOLS.includes(symbol)||!["LONG","SHORT"].includes(side))throw Error("Invalid symbol or side");
     if(process.env.BINANCE_MODE!=="FUTURES_DEMO")throw Error("Demo mode required");
+    if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");
+    if(exchange.owned.has(symbol))throw Error("Managed position awaiting reconciliation");
     const [all,info,book,mode,account]=await Promise.all([positions(),request("/fapi/v1/exchangeInfo"),request("/fapi/v1/ticker/bookTicker",{symbol}),request("/fapi/v1/positionSide/dual",{},true),request("/fapi/v3/account",{},true)]);
     if(account.canTrade===false)throw Error("Binance account cannot trade");
     if(all.some(p=>p.symbol===symbol)||all.length>=SETTINGS.maxPositions)throw Error("Existing position or maximum positions reached");
@@ -206,7 +227,7 @@ function mount(app,auth){
       }
       const active=await algos(symbol);
       if(!ids.every(x=>active.some(o=>o.clientAlgoId===x)))throw Error("Protective orders not both active");
-      exchange.owned.set(symbol,{side,openedAt:Date.now(),entry,quantity:Number(p.positionAmt)* (side==="SHORT"?-1:1),stop,target,ids});
+      exchange.owned.set(symbol,{side,openedAt:Date.now(),entry,quantity:Math.abs(Number(p.positionAmt)),orderId:order.orderId,exchangeTime:Number(order.updateTime)||Date.now(),stop,target,ids});
       exchange.lastOrder={symbol,side,orderId:order.orderId,status:order.status,quantity,entry,stop,target,action:"OPEN",at:Date.now()};
       return exchange.lastOrder;
     }catch(e){
@@ -221,7 +242,7 @@ function mount(app,auth){
   async function exchangeTask(fn){
     if(exchange.busy)throw Error("Exchange busy; retry after current request");
     exchange.busy=true;
-    try{const result=await fn();exchange.lastError=null;return result;}
+    try{exchange.lastError=null;return await fn();}
     catch(e){exchange.lastError=e.message;exchange.enabled=false;throw e;}
     finally{exchange.busy=false;}
   }
@@ -234,15 +255,13 @@ function mount(app,auth){
       for(const [symbol,p] of exchange.owned){
         const x=actual.find(y=>y.symbol===symbol&&signSide(y)===p.side);
         if(!x){
-          await cancelOwned(symbol);exchange.owned.delete(symbol);exchange.lastClose.set(symbol,now);
-          // Exchange-triggered exit must be reconciled before another automatic entry.
-          exchange.enabled=false;exchange.lastError="Exchange exit: verify realized PnL before restarting";
+          await cancelOwned(symbol);await settle(symbol,p);exchange.owned.delete(symbol);exchange.lastClose.set(symbol,now);
           continue;
         }
-        if(now-p.openedAt>=SETTINGS.maxHoldMs){
-          exchange.daily+=Math.min(0,Number(x.unRealizedProfit||0)-SETTINGS.feeRate*2*p.entry*Math.abs(p.quantity));
-          await closeExchange(symbol,p.side);
+        if(Math.abs(Math.abs(Number(x.positionAmt))-p.quantity)>Math.max(1e-9,p.quantity*1e-6)){
+          exchange.enabled=false;throw Error("External change to managed position; inspect Binance");
         }
+        if(now-p.openedAt>=SETTINGS.maxHoldMs)await closeExchange(symbol,p.side);
       }
       if(exchange.daily<=-SETTINGS.lossLimit)exchange.enabled=false;
       if(exchange.enabled&&!lastError&&lastCycle&&now-lastCycle<30000){
@@ -307,7 +326,7 @@ function mount(app,auth){
     }catch(e){res.status(502).json({success:false,code:e.code??null,error:e.message});}
   });
 
-  function exchangeState(){return {network:"Binance USD-M Futures Demo",mode:"EXCHANGE_DEMO",orderExecution:true,enabled:exchange.enabled,busy:exchange.busy,lastOrder:exchange.lastOrder,lastError:exchange.lastError,lastCycle:exchange.lastCycle,managed:[...exchange.owned.keys()],maxNotional:200};}
+  function exchangeState(){return {network:"Binance USD-M Futures Demo",mode:"EXCHANGE_DEMO",orderExecution:true,enabled:exchange.enabled,busy:exchange.busy,lastOrder:exchange.lastOrder,lastClosed:exchange.lastClosed??null,sessionNetPnl:exchange.daily,lastError:exchange.lastError,lastCycle:exchange.lastCycle,managed:[...exchange.owned.keys()],maxNotional:200};}
   function responseError(res,e){res.status(409).json({success:false,code:e.code??null,error:e.message});}
   app.get("/api/futures-demo/exchange/status",guard,async(req,res)=>{
     try{const a=await request("/fapi/v3/account",{},true),p=await positions(),u=a.assets?.find(x=>x.asset==="USDT");
@@ -325,7 +344,7 @@ function mount(app,auth){
   });
   app.post("/api/futures-demo/exchange/start",guard,async(req,res)=>{
     if(req.body.confirm!=="BINANCE_DEMO_ONLY")return res.status(400).json({success:false,error:"Demo confirmation required"});
-    try{await exchangeTask(async()=>{if(lastError||!lastCycle||Date.now()-lastCycle>30000)throw Error("Market data unavailable");if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");const a=await request("/fapi/v3/account",{},true);if(a.canTrade===false)throw Error("Account cannot trade");if((await positions()).length)throw Error("Close existing positions before starting automatic demo mode");exchange.enabled=true;});res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}
+    try{await exchangeTask(async()=>{if(lastError||!lastCycle||Date.now()-lastCycle>30000)throw Error("Market data unavailable");if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");if(exchange.owned.size)throw Error("Unreconciled positions; inspect Binance");const a=await request("/fapi/v3/account",{},true);if(a.canTrade===false)throw Error("Account cannot trade");if((await positions()).length)throw Error("Close existing positions before starting automatic demo mode");exchange.enabled=true;});res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}
   });
   app.post("/api/futures-demo/exchange/stop",guard,(req,res)=>{exchange.enabled=false;res.json({success:true,...exchangeState()});});
   app.post("/api/futures-demo/order-test",guard,async(req,res)=>{
