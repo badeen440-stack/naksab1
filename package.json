@@ -1,15 +1,14 @@
-
 {
-  "name": "naksab1",
-  "version": "1.0.0",
-  "description": "Naksab 1 trading signals engine",
-  "main": "server/server.js",
+  "name": "futures-signals-50",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Independent read-only research scanner",
+  "main": "signals50/server.js",
   "scripts": {
-    "start": "node server/server.js"
+    "start": "node signals50/server.js",
+    "test": "node -e \"console.log(require('./signals50/server').selfTest())\""
   },
-  "dependencies": {
-    "express": "^4.21.2",
-    "cors": "^2.8.5"
+  "engines": {
+    "node": ">=20"
   }
 }
-
