@@ -3,9 +3,11 @@ const crypto = require("node:crypto");
 const path = require("node:path");
 const BASE = "https://demo-fapi.binance.com";
 const SYMBOLS = ["BTCUSDT","ETHUSDT","DOGEUSDT"];
-const SETTINGS = Object.freeze({initialBalance:10000,notional:10,maxPositions:3,stopPercent:0.4,targetPercent:0.8,feeRate:0.0005,lossLimit:1,cooldownMs:15000,maxHoldMs:300000,cycleMs:5000});
-const FILTER = Object.freeze({maxAtrPct:0.25,maxFiveRangePct:0.65,minEfficiency:0.35,maxSpreadPct:0.15,maxDriftPct:0.25,maxQuoteJumpPct:0.30,shockPauseMs:60000});
-const FAST_DEMO = true; // experimental, demo only
+const SETTINGS = Object.freeze({initialBalance:10000,notional:10,maxPositions:3,stopPercent:0.4,targetPercent:0.8,feeRate:0.0005,lossLimit:1,cooldownMs:120000,maxHoldMs:900000,cycleMs:5000});
+const FILTER = Object.freeze({maxAtrPct:0.25,maxFiveRangePct:0.65,minEfficiency:0.35,maxSpreadPct:0.08,maxDriftPct:0.25,maxQuoteJumpPct:0.30,shockPauseMs:60000});
+const FAST_DEMO = false;
+const AUTO_MAX = 1; // one new demo position at a time; manage older positions safely
+const BOOT_DELAY = 60000;
 const positive = n => Number.isFinite(n) && n > 0;
 function ema(a,n) { const k=2/(n+1); return a.reduce((p,x,i)=>i===0?x:p+(x-p)*k,0); }
 function rsi(a,n=14) {
@@ -29,9 +31,11 @@ function volatility(candles){
 function entryBlock(sig,q,now,shockUntil=0){
   if(!sig||!q||!positive(q.bid)||!positive(q.ask)||q.ask<q.bid||!Number.isFinite(q.at)||now-q.at>12000||!Number.isFinite(sig.candleTime)||now-sig.candleTime>180000)return "STALE_DATA";
   if(!sig.volatility||!positive(sig.volatility.reference))return "MISSING_FILTER";
-  if(sig.volatility.reason&&!FAST_DEMO)return sig.volatility.reason;
+  if(sig.volatility.reason)return sig.volatility.reason;
   if(now<shockUntil)return "PRICE_SHOCK";
-  if((q.ask-q.bid)/q.bid*100>FILTER.maxSpreadPct)return "WIDE_SPREAD";
+  const spread=(q.ask-q.bid)/q.bid*100;
+  if(spread>FILTER.maxSpreadPct)return "WIDE_SPREAD";
+  if(sig.estimatedMovePct!=null&&sig.estimatedMovePct<2*(SETTINGS.feeRate*200+spread+0.03))return "FEE_EDGE";
   if(Math.abs((q.bid+q.ask)/2-sig.volatility.reference)/sig.volatility.reference*100>FILTER.maxDriftPct)return "PRICE_DRIFT";
   return null;
 }
@@ -40,6 +44,20 @@ function rankedDirection(e20,e50,rs,prices,v){
   const trend=(e20-e50)/e50*100,momentum=(prices.at(-1)-prices.at(-6))/prices.at(-6)*100;
   const score=trend*2+momentum+(rs-50)*0.008;
   return {direction:score>=0?"LONG":"SHORT",score:Math.abs(score)/(1+Math.max(0,v.atrPct)*2)};
+}
+function qualityDirection(prices,closed,v){
+  const e20=ema(prices,20),e50=ema(prices,50),rs=rsi(prices);
+  // Aggregate complete 5-minute closes, never use an unfinished bucket.
+  const five=closed.filter(x=>(Number(x[0])+60000)%300000===0).map(x=>Number(x[4]));
+  if(five.length<15)return {direction:"HOLD",reason:"CONFIRM_TREND",score:0,estimatedMovePct:0};
+  const higherFast=ema(five,5),higherSlow=ema(five,13);
+  const momentum=(prices.at(-1)-prices.at(-4))/prices.at(-4)*100;
+  const trend=(e20-e50)/e50*100, higher=(higherFast-higherSlow)/higherSlow*100;
+  const move=v.atrPct*Math.sqrt(15); // heuristic range proxy, not a return forecast
+  const long=trend>0.025&&higher>0.025&&momentum>0.035&&rs>=52&&rs<=68&&prices.at(-1)>e20;
+  const short=trend< -0.025&&higher< -0.025&&momentum< -0.035&&rs>=32&&rs<=48&&prices.at(-1)<e20;
+  const direction=long?"LONG":short?"SHORT":"HOLD";
+  return {direction:v.reason?"HOLD":direction,reason:v.reason||(direction==="HOLD"?"CONFIRM_TREND":null),score:Math.abs(trend)+Math.abs(higher)+Math.abs(momentum),estimatedMovePct:move};
 }
 function analyze(rows,now) {
   const closed=rows.filter(x=>Array.isArray(x)&&Number(x[6])<now).slice(-100);
@@ -52,8 +70,8 @@ function analyze(rows,now) {
   if(e20>e50 && previous<=50 && rs>50 && rs<70) signal="LONG";
   if(e20<e50 && previous>=50 && rs<50 && rs>30) signal="SHORT";
   const v=volatility(closed.map(x=>({high:Number(x[2]),low:Number(x[3]),close:Number(x[4])})));
-  const rank=rankedDirection(e20,e50,rs,prices,v);
-  return {signal:FAST_DEMO?rank.direction:(v.reason?"HOLD":signal),rawSignal:signal,score:rank.score,ema20:e20,ema50:e50,rsi:rs,candleTime,volatility:v};
+  const rank=qualityDirection(prices,closed,v);
+  return {signal:rank.direction,rawSignal:signal,qualityReason:rank.reason,score:rank.score,estimatedMovePct:rank.estimatedMovePct,ema20:e20,ema50:e50,rsi:rs,candleTime,volatility:v};
 }
 function pnl(p,price) { return (p.side==="LONG"?1:-1)*(price-p.entry)*p.quantity-SETTINGS.feeRate*(p.entry+price)*p.quantity; }
 function createPaper(){
@@ -105,7 +123,9 @@ function selfTest(){
   assert.equal(volatility(volatile).reason,"HIGH_VOLATILITY");
   const ref=trend.at(-1).close,sg={candleTime:now,volatility:volatility(trend)},quote={bid:ref,ask:ref+.01,at:now};
   assert.equal(entryBlock(sg,quote,now),null);
-  assert.equal(entryBlock({...sg,volatility:volatility(choppy)}, {bid:100.04,ask:100.05,at:now},now),null);
+  assert.equal(entryBlock({...sg,volatility:volatility(choppy)}, {bid:100.04,ask:100.05,at:now},now),"CHOPPY_MARKET");
+  assert.equal(entryBlock({...sg,estimatedMovePct:0.05},quote,now),"FEE_EDGE");
+  assert.equal(qualityDirection(Array(100).fill(100),Array.from({length:100},(_,i)=>[i*60000,0,0,0,100]),volatility(choppy)).direction,"HOLD");
   assert.equal(rankedDirection(101,100,60,[100,100,100,100,100,101],{atrPct:0.1}).direction,"LONG");
   assert.equal(rankedDirection(99,100,40,[100,100,100,100,100,99],{atrPct:0.1}).direction,"SHORT");
   assert.equal(entryBlock(sg,{...quote,ask:ref+1},now),"WIDE_SPREAD");
@@ -126,7 +146,7 @@ function selfTest(){
   p.step("BTCUSDT",{bid:100,ask:100,at:now+2},{signal:"LONG",candleTime:now+2},now+2);
   assert.equal(p.positions.size,0);
   p.setEnabled(false);assert.equal(p.snapshot(q).enabled,false);
-  return {passed:true,cases:21};
+  return {passed:true,cases:23};
 }
 const testResult=selfTest();
 function mount(app,auth){
@@ -147,8 +167,8 @@ function mount(app,auth){
     return d;
   }
   
-  // Exchange Demo is isolated from paper state. Never auto-start after a deploy.
-  const exchange = {enabled:false,busy:false,lastError:null,lastOrder:null,lastCycle:null,owned:new Map(),lastCandle:new Map(),lastClose:new Map(),daily:0,day:new Date().toISOString().slice(0,10),retryAt:0,failures:0,stopReason:null,lastHeartbeat:0};
+  // Auto starts only after demo-account reconciliation. No browser session is needed.
+  const exchange = {enabled:false,busy:false,lastError:null,lastOrder:null,lastCycle:null,owned:new Map(),lastCandle:new Map(),lastClose:new Map(),daily:0,day:new Date().toISOString().slice(0,10),retryAt:0,failures:0,stopReason:null,lastHeartbeat:0,bootPending:process.env.BINANCE_MODE==="FUTURES_DEMO",bootAt:Date.now()+BOOT_DELAY,bootReconciled:false};
   const prefix="nk1d_";
   const id=()=>prefix+crypto.randomBytes(10).toString("hex");
   const precision=x=>(String(x).split(".")[1]||"").replace(/0+$/,"").length;
@@ -211,9 +231,47 @@ function mount(app,auth){
     const relevant=[...fills,...exits];
     if(relevant.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))||!Number.isFinite(Number(t.realizedPnl))))throw Error("Unsupported commission asset or missing fill data");
     const net=relevant.reduce((v,t)=>v+Number(t.realizedPnl)-Number(t.commission),0);
-    exchange.daily+=net;
+    await syncDaily();
     exchange.lastClosed={symbol,side:p.side,netPnl:net,closedAt:Date.now()};
     if(exchange.daily<=-SETTINGS.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";}
+  }
+  async function syncDaily(){
+    const start=Date.parse(new Date().toISOString().slice(0,10)+"T00:00:00Z");
+    const all=await Promise.all(SYMBOLS.map(symbol=>request("/fapi/v1/userTrades",{symbol,startTime:start,limit:1000},true)));
+    if(all.some(a=>!Array.isArray(a)||a.length>=1000))throw Error("Daily fill history incomplete; safety stop");
+    const rows=all.flat();
+    if(rows.some(t=>t.commissionAsset!=="USDT"||!Number.isFinite(Number(t.commission))||!Number.isFinite(Number(t.realizedPnl))))throw Error("Daily fee data unavailable");
+    exchange.daily=rows.reduce((sum,t)=>sum+Number(t.realizedPnl)-Number(t.commission),0);
+  }
+  async function recoverPositions(){
+    if(process.env.BINANCE_MODE!=="FUTURES_DEMO")throw Error("Demo mode required");
+    const a=await request("/fapi/v3/account",{},true);
+    if(a.canTrade===false)throw Error("Account cannot trade");
+    const actual=await positions(), recovered=new Map();
+    for(const p of actual){
+      const symbol=p.symbol,side=signSide(p),qty=Math.abs(Number(p.positionAmt));
+      if(!SYMBOLS.includes(symbol)||recovered.has(symbol)||!positive(qty))throw Error("External position; startup paused");
+      const aa=await algos(symbol);
+      const mine=aa.filter(o=>String(o.clientAlgoId||"").startsWith(prefix)&&String(o.closePosition)==="true"&&o.side===(side==="LONG"?"SELL":"BUY")&&o.positionSide===(p.positionSide||"BOTH"));
+      const stop=mine.find(o=>(o.orderType||o.type)==="STOP_MARKET"),target=mine.find(o=>(o.orderType||o.type)==="TAKE_PROFIT_MARKET");
+      if(mine.length!==2||aa.length!==2||!stop||!target)throw Error("Unverified position protection; startup paused");
+      const trades=await request("/fapi/v1/userTrades",{symbol,startTime:Math.max(0,Date.now()-86400000),limit:1000},true);
+      if(!Array.isArray(trades)||!trades.length||trades.length>=1000)throw Error("Position recovery history incomplete");
+      const relevant=trades.filter(t=>t.positionSide===(p.positionSide||"BOTH")).sort((a,b)=>Number(b.time)-Number(a.time)||Number(b.id)-Number(a.id));
+      const last=relevant[0];if(!last||last.side!==(side==="LONG"?"BUY":"SELL"))throw Error("Unverified position entry");
+      const fills=relevant.filter(t=>String(t.orderId)===String(last.orderId));
+      const fillQty=fills.reduce((n,t)=>n+Number(t.qty),0);
+      if(Math.abs(fillQty-qty)>Math.max(1e-9,qty*1e-6))throw Error("Position quantity not reconciled");
+      const order=await request("/fapi/v1/order",{symbol,orderId:last.orderId},true);
+      if(!String(order.clientOrderId||"").startsWith(prefix)||order.status!=="FILLED")throw Error("External entry; startup paused");
+      const at=Math.min(...fills.map(t=>Number(t.time)));
+      if(!positive(at)||!positive(Number(p.entryPrice)))throw Error("Invalid recovered position");
+      recovered.set(symbol,{side,openedAt:at,entry:Number(p.entryPrice),quantity:qty,orderId:last.orderId,exchangeTime:at,stop:Number(stop.triggerPrice),target:Number(target.triggerPrice),ids:mine.map(o=>o.clientAlgoId)});
+    }
+    await syncDaily();
+    exchange.owned=recovered;
+    exchange.bootReconciled=true;
+    console.info("[demo] Startup reconciled",JSON.stringify({managed:recovered.size,daily:exchange.daily}));
   }
   async function closeExchange(symbol,side){
     const rows=await positions(symbol),p=rows.find(x=>signSide(x)===side);
@@ -232,6 +290,7 @@ function mount(app,auth){
   async function openExchange(symbol,side,automatic=false){
     if(!SYMBOLS.includes(symbol)||!["LONG","SHORT"].includes(side))throw Error("Invalid symbol or side");
     if(process.env.BINANCE_MODE!=="FUTURES_DEMO")throw Error("Demo mode required");
+    if(exchange.bootPending)throw Error("Startup reconciliation pending");
     if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");
     if(exchange.owned.has(symbol))throw Error("Managed position awaiting reconciliation");
     const [all,info,book,mode,account]=await Promise.all([positions(),request("/fapi/v1/exchangeInfo"),request("/fapi/v1/ticker/bookTicker",{symbol}),request("/fapi/v1/positionSide/dual",{},true),request("/fapi/v3/account",{},true)]);
@@ -308,10 +367,19 @@ function mount(app,auth){
     finally{exchange.busy=false;}
   }
   async function exchangeCycle(){
-    if(exchange.busy||Date.now()<exchange.retryAt||(!exchange.enabled&&!exchange.owned.size))return;
+    if(exchange.busy||Date.now()<exchange.retryAt||(!exchange.enabled&&!exchange.owned.size&&!exchange.bootPending&&exchange.stopReason!=="LOSS_LIMIT"))return;
     try{await exchangeTask(async()=>{
       const now=Date.now(),day=new Date(now).toISOString().slice(0,10);
-      if(day!==exchange.day){exchange.day=day;exchange.daily=0;}
+      if(exchange.bootPending){
+        if(now<exchange.bootAt||!lastCycle||now-lastCycle>30000||lastError)return;
+        try{await recoverPositions();exchange.bootPending=false;exchange.enabled=exchange.daily>-SETTINGS.lossLimit;exchange.stopReason=exchange.enabled?null:"LOSS_LIMIT";}
+        catch(e){if(!e.readRetry)exchange.bootPending=false;throw e;}
+      }
+      if(day!==exchange.day){
+        await syncDaily();exchange.day=day;
+        if(exchange.stopReason==="LOSS_LIMIT"&&exchange.bootReconciled&&exchange.daily>-SETTINGS.lossLimit){exchange.enabled=true;exchange.stopReason=null;}
+      }
+      if(!exchange.enabled&&!exchange.owned.size){exchange.lastCycle=now;return;}
       const actual=await positions();
       for(const [symbol,p] of exchange.owned){
         const x=actual.find(y=>y.symbol===symbol&&signSide(y)===p.side);
@@ -325,10 +393,10 @@ function mount(app,auth){
         if(now-p.openedAt>=SETTINGS.maxHoldMs)await closeExchange(symbol,p.side);
       }
       if(exchange.daily<=-SETTINGS.lossLimit){exchange.enabled=false;exchange.stopReason="LOSS_LIMIT";}
-      if(exchange.enabled&&lastCycle&&now-lastCycle<30000){
+      if(exchange.enabled&&lastCycle&&now-lastCycle<30000&&!lastError){
         const ranked=SYMBOLS.filter(symbol=>signals.has(symbol)).sort((a,b)=>(signals.get(b).score||0)-(signals.get(a).score||0));
         for(const symbol of ranked){
-          if(!exchange.enabled||exchange.owned.size>=SETTINGS.maxPositions)break;
+          if(!exchange.enabled||exchange.owned.size>=AUTO_MAX||actual.length>=AUTO_MAX)break;
           const sig=signals.get(symbol),q=quotes.get(symbol);
           if(!sig||!q||!["LONG","SHORT"].includes(sig.signal)||now-sig.candleTime>180000||now-q.at>12000||
              exchange.owned.has(symbol)||actual.some(p=>p.symbol===symbol)||(!FAST_DEMO&&exchange.lastCandle.get(symbol)===sig.candleTime)||
@@ -370,8 +438,8 @@ function mount(app,auth){
   app.get("/api/futures-demo/status",(req,res)=>{
     const now=Date.now();
     res.json({success:true,network:"Binance USD-M Futures Demo",mode:"PAPER_SIMULATION",orderExecution:false,
-      sessionOnly:true,settings:SETTINGS,fastDemo:FAST_DEMO,auto:{enabled:exchange.enabled,lastCycle:exchange.lastCycle,retrying:Date.now()<exchange.retryAt,stopReason:exchange.stopReason},volatilityFilter:FILTER,selfTest:testResult,lastCycle,lastError,marketHealthy:lastCycle!==null&&now-lastCycle<30000&&!lastError,
-      signals:SYMBOLS.map(symbol=>{const q=quotes.get(symbol),s=signals.get(symbol);const blocked=entryBlock(s,q,now,shockUntil.get(symbol)||0);return {symbol,...(s||{signal:"HOLD"}),signal:blocked?"HOLD":s.signal,entryBlocked:blocked,bid:q&&now-q.at<=12000?q.bid:null,ask:q&&now-q.at<=12000?q.ask:null};}),...paper.snapshot(quotes,now)});
+      sessionOnly:true,settings:SETTINGS,fastDemo:FAST_DEMO,auto:{enabled:exchange.enabled,starting:exchange.bootPending,lastCycle:exchange.lastCycle,retrying:Date.now()<exchange.retryAt,stopReason:exchange.stopReason},volatilityFilter:FILTER,selfTest:testResult,lastCycle,lastError,marketHealthy:lastCycle!==null&&now-lastCycle<30000&&!lastError,
+      signals:SYMBOLS.map(symbol=>{const q=quotes.get(symbol),s=signals.get(symbol);const blocked=entryBlock(s,q,now,shockUntil.get(symbol)||0);return {symbol,...(s||{signal:"HOLD"}),signal:blocked?"HOLD":s.signal,entryBlocked:blocked||s?.qualityReason||null,bid:q&&now-q.at<=12000?q.bid:null,ask:q&&now-q.at<=12000?q.ask:null};}),...paper.snapshot(quotes,now)});
   });
   function guard(req,res,next){if(!auth(req))return res.status(401).json({success:false,error:"Unauthorized"});next();}
   app.post("/api/futures-demo/paper/start",guard,(req,res)=>{
@@ -411,9 +479,9 @@ function mount(app,auth){
   });
   app.post("/api/futures-demo/exchange/start",guard,async(req,res)=>{
     if(req.body.confirm!=="BINANCE_DEMO_ONLY")return res.status(400).json({success:false,error:"Demo confirmation required"});
-    try{await exchangeTask(async()=>{if(lastError||!lastCycle||Date.now()-lastCycle>30000)throw Error("Market data unavailable");if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");if(exchange.owned.size)throw Error("Unreconciled positions; inspect Binance");const a=await request("/fapi/v3/account",{},true);if(a.canTrade===false)throw Error("Account cannot trade");if((await positions()).length)throw Error("Close existing positions before starting automatic demo mode");exchange.enabled=true;exchange.stopReason=null;exchange.retryAt=0;});res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}
+    try{await exchangeTask(async()=>{if(exchange.bootPending)throw Error("Startup reconciliation pending");if(lastError||!lastCycle||Date.now()-lastCycle>30000)throw Error("Market data unavailable");await syncDaily();if(exchange.daily<=-SETTINGS.lossLimit)throw Error("Session loss limit reached");if(exchange.owned.size)throw Error("Unreconciled positions; inspect Binance");const a=await request("/fapi/v3/account",{},true);if(a.canTrade===false)throw Error("Account cannot trade");if((await positions()).length)throw Error("Close existing positions before starting automatic demo mode");exchange.enabled=true;exchange.bootPending=false;exchange.bootReconciled=true;exchange.stopReason=null;exchange.retryAt=0;});res.json({success:true,...exchangeState()});}catch(e){responseError(res,e);}
   });
-  app.post("/api/futures-demo/exchange/stop",guard,(req,res)=>{exchange.enabled=false;exchange.stopReason="MANUAL_STOP";res.json({success:true,...exchangeState()});});
+  app.post("/api/futures-demo/exchange/stop",guard,(req,res)=>{exchange.enabled=false;exchange.bootPending=false;exchange.stopReason="MANUAL_STOP";res.json({success:true,...exchangeState()});});
   app.post("/api/futures-demo/order-test",guard,async(req,res)=>{
     if(req.body.confirm!=="VALIDATION_ONLY"||!SYMBOLS.includes(req.body.symbol)||!["LONG","SHORT"].includes(req.body.side))return res.status(400).json({success:false,error:"Invalid validation request"});
     if(testBusy||Date.now()-lastTest<15000)return res.status(429).json({success:false,error:"Test rate limit"});
