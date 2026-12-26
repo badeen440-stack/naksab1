@@ -62,7 +62,26 @@ async function get(p,params={}){
  if(!r.ok)throw Error("Market HTTP "+r.status);
  const j=await r.json();if(j?.code<0)throw Error("Market API "+j.code);return j;
 }
-let state={status:"starting",scanned:0,total:0,updated:null,rows:[],error:null},busy=false;
+let state={status:"starting",scanned:0,total:0,updated:null,rows:[],error:null},busy=false,quoteBusy=false;
+const quotes=new Map();
+const preliminaryTest={status:"UNVALIDATED",sample:"BTC, ETH, SOL, DOGE",period:"2026-12-21 / 2026-12-26",trades:14,wins:6,losses:8,winRate:42.857,netR:0.06712};
+function quoteInZone(s,q,now){
+  if(!q||now-q.at>25000)return false;
+  const b=Number(q.bidPrice),a=Number(q.askPrice),p=s.side==="LONG"?a:b;
+  return positive(b)&&positive(a)&&a>=b&&(a-b)/((a+b)/2)<=CFG.maxSpread&&p>=s.entryLow&&p<=s.entryHigh;
+}
+async function refreshQuotes(){
+ if(quoteBusy)return;quoteBusy=true;
+ try{
+  const active=state.rows.filter(x=>["LONG","SHORT"].includes(x.side)&&x.expiresAt>Date.now());
+  for(let i=0;i<active.length;i+=CFG.concurrency){
+   await Promise.all(active.slice(i,i+CFG.concurrency).map(async s=>{
+     try{const q=await get("/fapi/v1/ticker/bookTicker",{symbol:s.symbol});quotes.set(s.symbol,{...q,at:Date.now()});}
+     catch{quotes.delete(s.symbol);}
+   }));
+  }
+ }finally{quoteBusy=false;}
+}
 async function scan(){
  if(busy)return;busy=true;state={...state,status:"scanning"};
  try{
@@ -77,7 +96,7 @@ async function scan(){
     const symbol=t.symbol,base={symbol,quoteVolume:Number(t.quoteVolume)};
     try{
      const [a,b,c]=await Promise.all(["5m","15m","1h"].map(interval=>get("/fapi/v1/klines",{symbol,interval,limit:121})));
-     const q=await get("/fapi/v1/ticker/bookTicker",{symbol});
+     const q=await get("/fapi/v1/ticker/bookTicker",{symbol});quotes.set(symbol,{...q,at:Date.now()});
      const now=marketNow(),tick=Number(bySymbol.get(symbol).filters.find(x=>x.filterType==="PRICE_FILTER")?.tickSize);
      const result=evaluate(bars(a,300000,now),bars(b,900000,now),bars(c,3600000,now),q,tick,now);
      return {...base,...result,expiresAt:Date.now()+(result.validFor||0)};
@@ -92,9 +111,14 @@ async function scan(){
 }
 function snapshot(){
  const now=Date.now(),fresh=Boolean(state.updated&&now-state.updated<CFG.cycle*2);
- const rows=state.rows.map(x=>!["LONG","SHORT"].includes(x.side)?x:(!fresh||x.expiresAt<=now)?{symbol:x.symbol,side:"HOLD",reason:"انتهت صلاحية الإشارة",quoteVolume:x.quoteVolume}:x);
+ const rows=state.rows.map(x=>{
+  if(!["LONG","SHORT"].includes(x.side))return x;
+  const q=quotes.get(x.symbol);
+  if(!fresh||x.expiresAt<=now||!quoteInZone(x,q,now))return {symbol:x.symbol,side:"HOLD",reason:!fresh||x.expiresAt<=now?"انتهت صلاحية الإشارة":"السعر خارج المنطقة أو لم يتم التحقق منه حديثاً",quoteVolume:x.quoteVolume};
+  return {...x,price:Number(x.side==="LONG"?q.askPrice:q.bidPrice),quoteCheckedAt:q.at};
+ });
  const opportunities=rows.filter(x=>["LONG","SHORT"].includes(x.side)).sort((a,b)=>b.score-a.score).slice(0,5);
- return {...state,rows,opportunities,mode:"READ_ONLY",fresh,scoreMeaning:"Indicator alignment, not success probability",costAssumption:CFG.fee+CFG.slippage};
+ return {...state,rows,opportunities,mode:"RESEARCH_ONLY",validation:preliminaryTest,fresh,scoreMeaning:"Indicator alignment, not success probability",costAssumption:CFG.fee+CFG.slippage};
 }
 function client(){
  const $=id=>document.getElementById(id),el=(tag,text,cls)=>{const a=document.createElement(tag);if(text!=null)a.textContent=text;if(cls)a.className=cls;return a;};
@@ -121,8 +145,8 @@ function client(){
  }
  $("refresh").onclick=refresh;refresh();setInterval(refresh,15000);
 }
-const HTML='<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101621"><title>Futures Signals 50</title><style>*{box-sizing:border-box}body{background:#101621;color:#e9eef8;font:15px system-ui;margin:0;padding:16px;max-width:850px;margin-inline:auto}h1{color:#eac06c}h2{font-size:18px}p{line-height:1.6;color:#bac8d8}article,section{background:#1b2535;border:1px solid #35445b;border-radius:12px;padding:13px;margin:10px 0}strong{direction:ltr;display:inline-block}.long{color:#46e0a0}.short{color:#ff8a89}.muted{color:#9baec6}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.grid div{background:#111b29;padding:10px;border-radius:8px}small{display:block;color:#a7b5c6}button{background:#eac06c;color:#131924;border:0;border-radius:9px;padding:12px;font-weight:bold}summary{cursor:pointer}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px 4px;border-bottom:1px solid #364356;text-align:right}td:first-child{direction:ltr;text-align:left}</style><h1>Futures Signals 50</h1><p>ماسح Binance USDⓈ-M · تحليل فقط، لا ينفذ أوامر.</p><section><b id="state">جاري الفحص</b><p id="stamp"></p><button id="refresh">تحديث العرض</button></section><h2>أفضل 5 فرص مؤهلة</h2><div id="opps"></div><section><details><summary>جميع العملات الخمسين</summary><table><thead><tr><th>العملة</th><th>الإشارة</th><th>السبب</th></tr></thead><tbody id="rows"></tbody></table></details></section><p>درجات المؤشرات ليست احتمالات نجاح. التكاليف تقديرية ولا تشمل التمويل. قد تتغير الأسعار قبل التنفيذ. لم تثبت دقة الاستراتيجية باختبار تاريخي حتى الآن.</p><script>('+client.toString()+')()</script></html>';
-function start(){const app=http.createServer((req,res)=>{res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");if(req.method!=="GET"){res.writeHead(405);return res.end();}if(req.url==="/api/signals"){res.setHeader("Content-Type","application/json; charset=utf-8");return res.end(JSON.stringify(snapshot()));}if(req.url==="/"){res.setHeader("Content-Type","text/html; charset=utf-8");return res.end(HTML);}res.writeHead(404);res.end();});app.listen(Number(process.env.PORT)||8080,"0.0.0.0",()=>console.log("Futures Signals 50 ready"));void scan();setInterval(scan,CFG.cycle);}
+const HTML='<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101621"><title>Futures Signals 50</title><style>*{box-sizing:border-box}body{background:#101621;color:#e9eef8;font:15px system-ui;margin:0;padding:16px;max-width:850px;margin-inline:auto}h1{color:#eac06c}h2{font-size:18px}p{line-height:1.6;color:#bac8d8}article,section{background:#1b2535;border:1px solid #35445b;border-radius:12px;padding:13px;margin:10px 0}strong{direction:ltr;display:inline-block}.long{color:#46e0a0}.short{color:#ff8a89}.muted{color:#9baec6}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.grid div{background:#111b29;padding:10px;border-radius:8px}small{display:block;color:#a7b5c6}button{background:#eac06c;color:#131924;border:0;border-radius:9px;padding:12px;font-weight:bold}summary{cursor:pointer}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:9px 4px;border-bottom:1px solid #364356;text-align:right}td:first-child{direction:ltr;text-align:left}</style><h1>Futures Signals 50</h1><p>ماسح Binance USDⓈ-M · تحليل فقط، لا ينفذ أوامر.</p><section><b id="state">جاري الفحص</b><p id="stamp"></p><button id="refresh">تحديث العرض</button></section><section><b style="color:#eac06c">نسخة اختبارية · الدقة غير مثبتة</b><p>عينة تاريخية أولية: 14 صفقة، 6 رابحة و8 خاسرة. لا تعتمد عليها لتداول أموال حقيقية. النتائج بعد تكلفة تقديرية ودون تمويل.</p></section><h2>أفضل 5 فرص بحثية مؤهلة</h2><div id="opps"></div><section><details><summary>جميع العملات الخمسين</summary><table><thead><tr><th>العملة</th><th>الإشارة</th><th>السبب</th></tr></thead><tbody id="rows"></tbody></table></details></section><p>درجات المؤشرات ليست احتمالات نجاح. التكاليف تقديرية ولا تشمل التمويل. قد تتغير الأسعار قبل التنفيذ. الاختبار التاريخي الأولي غير كافٍ لإثبات دقة الاستراتيجية.</p><script>('+client.toString()+')()</script></html>';
+function start(){const app=http.createServer((req,res)=>{res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");if(req.method!=="GET"){res.writeHead(405);return res.end();}if(req.url==="/api/signals"){res.setHeader("Content-Type","application/json; charset=utf-8");return res.end(JSON.stringify(snapshot()));}if(req.url==="/"){res.setHeader("Content-Type","text/html; charset=utf-8");return res.end(HTML);}res.writeHead(404);res.end();});app.listen(Number(process.env.PORT)||8080,"0.0.0.0",()=>console.log("Futures Signals 50 ready"));void scan();setInterval(scan,CFG.cycle);setInterval(refreshQuotes,10000);}
 function selfTest(){const assert=require("node:assert/strict"),now=Date.now(),t=300000;
  const make=(step,period)=>Array.from({length:120},(_,i)=>{const close=100+i*step,at=now-(120-i)*period;return [at,close,close+.1,close-.1,close,1,at+period-1,1000];});
  const a=bars(make(.1,t),t,now);
@@ -134,7 +158,10 @@ function selfTest(){const assert=require("node:assert/strict"),now=Date.now(),t=
  assert.equal(evaluate(a,a,a,{bidPrice:a.at(-1).close,askPrice:a.at(-1).close},.01,now).side,"HOLD");
  assert.throws(()=>bars(make(.1,t).slice(0,50),t,now));
  assert.equal(ALLOWED.has("/fapi/v1/order"),false);
- return {passed:true,cases:9};
+ assert.equal(quoteInZone({side:"LONG",entryLow:99,entryHigh:101},{bidPrice:100,askPrice:100.01,at:now},now),true);
+ assert.equal(quoteInZone({side:"LONG",entryLow:99,entryHigh:101},{bidPrice:102,askPrice:102.01,at:now},now),false);
+ assert.equal(quoteInZone({side:"SHORT",entryLow:99,entryHigh:101},{bidPrice:100,askPrice:100.01,at:now-26000},now),false);
+ return {passed:true,cases:12};
 }
 module.exports={evaluate,levels,bars,indicators,selfTest};
 if(require.main===module){console.log(selfTest());start();}
